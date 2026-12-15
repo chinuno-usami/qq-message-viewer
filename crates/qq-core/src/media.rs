@@ -269,7 +269,9 @@ mod tests {
         assert_eq!(idx.find_by_md5("abcdef"), Some(file.clone()));
         assert_eq!(idx.find_by_name("abcdef.JPG"), Some(file.clone()));
         let raw = r"::NTOSFull::C:\Users\x\nt_qq\nt_data\Pic\2026-12\Ori\abcdef.jpg";
-        assert_eq!(idx.resolve_raw_path(raw), Some(file.clone()));
+        let resolved = idx.resolve_raw_path(raw).expect("raw path should resolve");
+        // Windows 大小写不敏感且允许混合分隔符，直接比较规范化后的路径。
+        assert_eq!(resolved.canonicalize().ok(), file.canonicalize().ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
