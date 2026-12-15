@@ -202,6 +202,16 @@ fn load_recent(conn: &Connection) -> RecentIndex {
 
 impl NtDatabase {
     pub fn open(path: &Path, key: Option<&Passphrase>) -> CoreResult<Self> {
+        Self::open_with_options(path, key, false)
+    }
+
+    /// 打开数据库。`ignore_hot_wal = true` 时显式忽略未合并的 `-wal`，
+    /// 仅读取主库最后一次 checkpoint 的只读快照（可能缺少最新消息）。
+    pub fn open_with_options(
+        path: &Path,
+        key: Option<&Passphrase>,
+        ignore_hot_wal: bool,
+    ) -> CoreResult<Self> {
         if !path.is_file() {
             return Err(CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -210,10 +220,12 @@ impl NtDatabase {
         }
         let hot_wal = has_hot_wal(path);
         if let Some(wal) = &hot_wal {
-            return Err(CoreError::HotWal {
-                path: path.display().to_string(),
-                wal: wal.display().to_string(),
-            });
+            if !ignore_hot_wal {
+                return Err(CoreError::HotWal {
+                    path: path.display().to_string(),
+                    wal: wal.display().to_string(),
+                });
+            }
         }
         let conn = open_database_connection(path, key)?;
         let has_c2c = table_exists(conn.conn(), "c2c_msg_table");

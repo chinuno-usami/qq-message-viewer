@@ -13,7 +13,7 @@ fn usage() -> &'static str {
     "qq-cli — QQNT nt_msg.db 只读调试/验证工具
 
 用法:
-  qq-cli [--db <nt_msg.db>] [--key <hex或文本>] [--key-file <.ntqq_key>] [--nt-data <dir>] <command> [args]
+  qq-cli [--db <nt_msg.db>] [--key <hex或文本>] [--key-file <.ntqq_key>] [--nt-data <dir>] [--ignore-wal] <command> [args]
 
 命令:
   validate-key                       校验密钥与数据库（sqlite_master / 关键表）
@@ -50,6 +50,7 @@ struct GlobalOpts {
     key: Option<String>,
     key_file: Option<PathBuf>,
     nt_data: Option<PathBuf>,
+    ignore_wal: bool,
 }
 
 fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
@@ -58,6 +59,7 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
         key: None,
         key_file: None,
         nt_data: None,
+        ignore_wal: false,
     };
     let mut rest = Vec::new();
     let mut i = 0;
@@ -74,6 +76,7 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
             "--key" => opts.key = Some(take(&mut i, "--key")?),
             "--key-file" => opts.key_file = Some(PathBuf::from(take(&mut i, "--key-file")?)),
             "--nt-data" => opts.nt_data = Some(PathBuf::from(take(&mut i, "--nt-data")?)),
+            "--ignore-wal" => opts.ignore_wal = true,
             "--help" | "-h" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -132,7 +135,17 @@ fn open_db(opts: &GlobalOpts) -> Result<NtDatabase, String> {
             opts.db.display()
         ));
     }
-    NtDatabase::open(&opts.db, key.as_ref()).map_err(|e| e.to_string())
+    let db = NtDatabase::open_with_options(&opts.db, key.as_ref(), opts.ignore_wal)
+        .map_err(|e| e.to_string())?;
+    if opts.ignore_wal {
+        if let Some(wal) = &db.hot_wal {
+            eprintln!(
+                "警告: 已忽略非空 WAL 文件 {}，仅读取主库最后一次 checkpoint 的快照，最新消息可能缺失",
+                wal.display()
+            );
+        }
+    }
+    Ok(db)
 }
 
 fn opt_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {

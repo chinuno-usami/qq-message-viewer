@@ -538,6 +538,11 @@ fn hot_wal_is_rejected_not_ignored() {
         Err(e) => e,
     };
     assert!(matches!(err, CoreError::HotWal { .. }), "got {:?}", err);
+
+    // 显式忽略 WAL 时仍可读取主库旧快照，并保留 hot_wal 提示。
+    let db = NtDatabase::open_with_options(&db_path, None, true).unwrap();
+    assert!(db.hot_wal.is_some());
+    assert!(!db.list_sessions().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

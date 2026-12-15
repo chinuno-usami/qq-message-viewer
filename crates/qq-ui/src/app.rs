@@ -310,6 +310,7 @@ pub struct ViewerApp {
     pending_key_nt_data: Option<PathBuf>,
 
     show_key_dialog: bool,
+    show_hot_wal_dialog: bool,
     key_dialog_error: Option<String>,
     confirm_key_requested: bool,
     remember_key: bool,
@@ -394,6 +395,7 @@ impl ViewerApp {
             pending_key_path: None,
             pending_key_nt_data: None,
             show_key_dialog: false,
+            show_hot_wal_dialog: false,
             key_dialog_error: None,
             confirm_key_requested: false,
             remember_key: false,
@@ -445,6 +447,7 @@ impl ViewerApp {
             return;
         }
         self.state.error = None;
+        self.show_hot_wal_dialog = false;
         self.current_db_path = Some(path.clone());
         self.current_nt_data = nt_data.clone();
 
@@ -532,7 +535,19 @@ impl ViewerApp {
         nt_data: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        self.start_open_with_options(path, key, nt_data, false, cx);
+    }
+
+    fn start_open_with_options(
+        &mut self,
+        path: PathBuf,
+        key: Option<Passphrase>,
+        nt_data: Option<PathBuf>,
+        ignore_hot_wal: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.show_key_dialog = false;
+        self.show_hot_wal_dialog = false;
         self.key_dialog_error = None;
         self.state.error = None;
         self.loading_text = Some("正在打开数据库并构建索引…".into());
@@ -546,7 +561,12 @@ impl ViewerApp {
         let key_for_task = key;
         let nt_data_for_task = nt_data;
         let task = cx.background_spawn(async move {
-            UiState::open(&path, key_for_task.as_ref(), nt_data_for_task.as_deref())
+            UiState::open_with_options(
+                &path,
+                key_for_task.as_ref(),
+                nt_data_for_task.as_deref(),
+                ignore_hot_wal,
+            )
         });
 
         cx.spawn(async move |this, cx| {
@@ -574,6 +594,13 @@ impl ViewerApp {
                                 .unwrap_or_default(),
                             view.state.all_sessions.len()
                         );
+                        if let Some(wal) = view.state.db.as_ref().and_then(|db| db.hot_wal.as_ref())
+                        {
+                            view.state.status.push_str(&format!(
+                                " · 警告: 已忽略未合并 WAL {}，最新消息可能缺失",
+                                wal.display()
+                            ));
+                        }
                         if view.save_key_on_success {
                             view.save_key_on_success = false;
                             if let Some(key) = view.passphrase.as_ref() {
@@ -591,10 +618,13 @@ impl ViewerApp {
                         view.save_key_on_success = false;
                         view.pending_notice = None;
                         let is_key_error =
-                            matches!(e, CoreError::MissingKey { .. } | CoreError::WrongKey(_));
+                            matches!(&e, CoreError::MissingKey { .. } | CoreError::WrongKey(_));
+                        let is_hot_wal = matches!(&e, CoreError::HotWal { .. });
                         view.state.error = Some(e.to_string());
                         view.state.status = "打开失败".into();
-                        if is_key_error {
+                        if is_hot_wal {
+                            view.show_hot_wal_dialog = true;
+                        } else if is_key_error {
                             let path = view
                                 .pending_key_path
                                 .clone()
@@ -733,6 +763,26 @@ impl ViewerApp {
             }
             cx.notify();
         }
+    }
+
+    fn on_hot_wal_cancel(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.show_hot_wal_dialog = false;
+        self.state.error = None;
+        self.state.status = "已取消打开".into();
+        cx.notify();
+    }
+
+    fn on_hot_wal_ignore(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.show_hot_wal_dialog = false;
+        let Some(path) = self.current_db_path.clone() else {
+            self.state.error = Some("没有待打开的数据库".into());
+            cx.notify();
+            return;
+        };
+        let key = self.passphrase.clone();
+        let nt_data = self.current_nt_data.clone();
+        self.start_open_with_options(path, key, nt_data, true, cx);
+        cx.notify();
     }
 
     fn on_key_cancel(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2468,6 +2518,74 @@ impl ViewerApp {
             .into_any_element()
     }
 
+    fn render_hot_wal_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let pending = self
+            .current_db_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        div()
+            .id("hot-wal-overlay")
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .w_full()
+            .h_full()
+            .bg(rgb(0x000000).opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(620.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_5()
+                    .rounded_lg()
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("检测到未合并的 WAL 文件"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(format!(
+                                "{} 存在非空 -wal 文件，最新已提交事务可能只保存在 WAL 中。当前只读解密 VFS 不处理 WAL；忽略 WAL 仅读取主库最后一次 checkpoint 的快照，可能缺少最近消息，但主库本身仍可读取。建议关闭 QQ 让其完成 checkpoint 后再打开。",
+                                pending
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("hot-wal-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(Self::on_hot_wal_cancel)),
+                            )
+                            .child(
+                                Button::new("hot-wal-ignore")
+                                    .small()
+                                    .primary()
+                                    .label("忽略 WAL，仅读取主库")
+                                    .on_click(cx.listener(Self::on_hot_wal_ignore)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_key_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pending = self
             .pending_key_path
@@ -2613,6 +2731,9 @@ impl Render for ViewerApp {
         }
         if self.show_key_dialog {
             root = root.child(self.render_key_dialog(cx));
+        }
+        if self.show_hot_wal_dialog {
+            root = root.child(self.render_hot_wal_dialog(cx));
         }
 
         root

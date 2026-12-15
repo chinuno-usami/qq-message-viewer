@@ -214,3 +214,17 @@ fn state_paging_search_and_export() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hot_wal_can_be_explicitly_ignored() {
+    let dir = temp_dir("hot-wal");
+    let path = build_db(&dir);
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    std::fs::write(&wal, b"fake-wal-bytes").unwrap();
+
+    assert!(UiState::open(&path, None, None).is_err());
+    let state = UiState::open_with_options(&path, None, None, true).unwrap();
+    assert_eq!(state.all_sessions.len(), 2);
+    assert!(state.db.as_ref().unwrap().hot_wal.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

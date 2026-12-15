@@ -97,7 +97,17 @@ impl UiState {
         key: Option<&Passphrase>,
         nt_data: Option<&Path>,
     ) -> CoreResult<Self> {
-        let db = NtDatabase::open(db_path, key)?;
+        Self::open_with_options(db_path, key, nt_data, false)
+    }
+
+    /// 打开数据库；`ignore_hot_wal = true` 时忽略未合并的 WAL，仅读主库快照。
+    pub fn open_with_options(
+        db_path: &Path,
+        key: Option<&Passphrase>,
+        nt_data: Option<&Path>,
+        ignore_hot_wal: bool,
+    ) -> CoreResult<Self> {
+        let db = NtDatabase::open_with_options(db_path, key, ignore_hot_wal)?;
         let all_sessions = db.list_sessions()?;
         let media_index = nt_data.filter(|p| p.is_dir()).map(MediaIndex::build);
         let mut state = Self {

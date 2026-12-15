@@ -39,7 +39,7 @@ impl fmt::Display for CoreError {
             CoreError::NotNtDatabase(m) => write!(f, "不是 NTQQ 数据库: {}", m),
             CoreError::DatabaseCorrupt(m) => write!(f, "数据库页面损坏: {}", m),
             CoreError::MissingTable(t) => write!(f, "缺少表 {}", t),
-            CoreError::HotWal { path, wal } => write!(f, "检测到未合并的 WAL 文件 {}（数据库 {}）。为避免丢失最新消息，请先关闭 QQ 让其完成 checkpoint，或把 db + wal + shm 复制到副本后在可写环境打开恢复", wal, path),
+            CoreError::HotWal { path, wal } => write!(f, "检测到未合并的 WAL 文件 {}（数据库 {}）。为避免丢失最新消息，请先关闭 QQ 让其完成 checkpoint；如仅需读取主库旧快照，可在界面确认忽略 WAL 或使用 CLI --ignore-wal（会缺少 WAL 中尚未合并的最新消息）", wal, path),
             CoreError::InvalidWire(m) => write!(f, "Protobuf wire 解析失败: {}", m),
             CoreError::InvalidKey(m) => write!(f, "密钥无效: {}", m),
             CoreError::KeyStore(m) => write!(f, "密钥保存失败: {}", m),
