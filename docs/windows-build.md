@@ -24,7 +24,14 @@ cargo build --release -p qq-ui --features gpui
 产物为 `target\release\qq-viewer.exe`（CLI 为 `qq-cli.exe`）。GitHub Actions 已配置
 Windows CI 编译验证（`.github/workflows/ci.yml`）。
 
-> 说明：密钥目前仅在内存中保存，尚未实现 Windows DPAPI 持久化与 NTQQ 进程内存提取。
+密钥保存与提取（仅 Windows）：
+
+- 勾选“记住密钥”后使用 `CryptProtectData`（DPAPI，当前用户）加密保存到
+  `%LOCALAPPDATA%\qq-message-viewer\ntqq_key.dpapi`；取消勾选即删除。
+- 登录 QQ 后可在密钥窗口显式点击“从 QQ 进程提取”：只读扫描 `QQ.exe` / `QQNT.exe`
+  内存中的 32 位十六进制候选，并用当前库第 1 页 SQLCipher HMAC 校验；
+  不注入、不 hook，失败会留在窗口供手动输入。
+- 内存提取需要与 QQ 同一用户权限，可能被杀软拦截或随 QQ 版本失效。
 
 ## 2. 从 Linux 交叉编译到 Windows（MSVC）
 
@@ -54,6 +61,8 @@ cargo xwin build --release -p qq-core -p qq-cli --target x86_64-pc-windows-msvc
 - 若 GPUI 布局/渲染依赖 Windows SDK 的 `fxc.exe`，Linux 上可用 Wine 运行 SDK 中的
   `fxc.exe`，或改在 Windows 机器/CI 上做最终 release 链接；纯 `cargo check` 与
   `qq-core`/`qq-cli` 不依赖 `fxc.exe`。
+- Windows 便携打包可执行 `pwsh scripts/package-windows.ps1`，产物为
+  `dist\qq-viewer-windows-x64.zip`（包含 `qq-viewer.exe`、`qq-cli.exe` 与 `使用说明.txt`）。
 - 也可使用 `x86_64-pc-windows-gnu` + mingw-w64，但 GPUI/DirectX 与 MSVC ABI 兼容性
   不如 MSVC 路线，不作为推荐方案。
 - 交叉编译产物为未签名 exe；首次运行可能触发 SmartScreen。发布打包见计划 M4。

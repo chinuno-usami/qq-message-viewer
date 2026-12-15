@@ -42,29 +42,55 @@ impl PageDecryptor {
     pub fn new(passphrase: &[u8], salt: [u8; 16]) -> Self {
         let enc_key = derive_enc_key(passphrase, &salt);
         let mut salt_hmac = salt;
-        for b in salt_hmac.iter_mut() { *b ^= 0x3a; }
+        for b in salt_hmac.iter_mut() {
+            *b ^= 0x3a;
+        }
         let hk = pbkdf2_hmac_sha512(&enc_key, &salt_hmac, 2, 32);
         let mut hmac_key = [0u8; 32];
         hmac_key.copy_from_slice(&hk[..32]);
-        Self { salt, enc_key, hmac_key }
+        Self {
+            salt,
+            enc_key,
+            hmac_key,
+        }
     }
 
-    pub fn salt(&self) -> &[u8; 16] { &self.salt }
+    pub fn salt(&self) -> &[u8; 16] {
+        &self.salt
+    }
 
     /// 解密一页（pgno 从 1 开始）。HMAC 校验失败返回 Err(page_no)。
     pub fn decrypt_page(&self, pgno: u32, raw: &[u8]) -> Result<[u8; CIPHER_PAGE_SIZE], u32> {
-        if pgno == 0 || raw.len() != CIPHER_PAGE_SIZE { return Err(pgno); }
+        if pgno == 0 || raw.len() != CIPHER_PAGE_SIZE {
+            return Err(pgno);
+        }
         let (ct, iv, mac): (&[u8], &[u8], &[u8]) = if pgno == 1 {
-            if raw[..16] != self.salt { return Err(pgno); }
-            (&raw[16..CIPHER_PAGE_SIZE - RESERVE], &raw[CIPHER_PAGE_SIZE - RESERVE..CIPHER_PAGE_SIZE - RESERVE + IV_LEN], &raw[CIPHER_PAGE_SIZE - RESERVE + IV_LEN..CIPHER_PAGE_SIZE - RESERVE + IV_LEN + HMAC_LEN])
+            if raw[..16] != self.salt {
+                return Err(pgno);
+            }
+            (
+                &raw[16..CIPHER_PAGE_SIZE - RESERVE],
+                &raw[CIPHER_PAGE_SIZE - RESERVE..CIPHER_PAGE_SIZE - RESERVE + IV_LEN],
+                &raw[CIPHER_PAGE_SIZE - RESERVE + IV_LEN
+                    ..CIPHER_PAGE_SIZE - RESERVE + IV_LEN + HMAC_LEN],
+            )
         } else {
-            (&raw[..CIPHER_PAGE_SIZE - RESERVE], &raw[CIPHER_PAGE_SIZE - RESERVE..CIPHER_PAGE_SIZE - RESERVE + IV_LEN], &raw[CIPHER_PAGE_SIZE - RESERVE + IV_LEN..CIPHER_PAGE_SIZE - RESERVE + IV_LEN + HMAC_LEN])
+            (
+                &raw[..CIPHER_PAGE_SIZE - RESERVE],
+                &raw[CIPHER_PAGE_SIZE - RESERVE..CIPHER_PAGE_SIZE - RESERVE + IV_LEN],
+                &raw[CIPHER_PAGE_SIZE - RESERVE + IV_LEN
+                    ..CIPHER_PAGE_SIZE - RESERVE + IV_LEN + HMAC_LEN],
+            )
         };
         // 校验 HMAC-SHA1(ct || iv || pgno_le32)
         let expected = hmac_sha1(&self.hmac_key, ct, iv, pgno);
-        if !constant_time_eq(&expected, mac) { return Err(pgno); }
+        if !constant_time_eq(&expected, mac) {
+            return Err(pgno);
+        }
         // AES-256-CBC 解密（无 padding；长度必为 16 的倍数）
-        if ct.len() % 16 != 0 { return Err(pgno); }
+        if ct.len() % 16 != 0 {
+            return Err(pgno);
+        }
         let cipher = Aes256::new_from_slice(&self.enc_key).map_err(|_| pgno)?;
         let mut plain_ct = vec![0u8; ct.len()];
         let mut prev = [0u8; 16];
@@ -72,7 +98,9 @@ impl PageDecryptor {
         for (ci, chunk) in ct.chunks_exact(16).enumerate() {
             let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(chunk);
             cipher.decrypt_block(&mut block);
-            for j in 0..16 { plain_ct[ci * 16 + j] = block[j] ^ prev[j]; }
+            for j in 0..16 {
+                plain_ct[ci * 16 + j] = block[j] ^ prev[j];
+            }
             prev.copy_from_slice(chunk);
         }
         let mut out = [0u8; CIPHER_PAGE_SIZE];
@@ -96,7 +124,10 @@ fn hmac_sha1(key: &[u8], ct: &[u8], iv: &[u8], pgno: u32) -> [u8; HMAC_LEN] {
     }
     let mut ipad = [0u8; 64];
     let mut opad = [0u8; 64];
-    for i in 0..64 { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5c; }
+    for i in 0..64 {
+        ipad[i] = k[i] ^ 0x36;
+        opad[i] = k[i] ^ 0x5c;
+    }
     let mut inner = Sha1::new();
     inner.update(ipad);
     inner.update(ct);
@@ -113,26 +144,37 @@ fn hmac_sha1(key: &[u8], ct: &[u8], iv: &[u8], pgno: u32) -> [u8; HMAC_LEN] {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() { return false; }
+    if a.len() != b.len() {
+        return false;
+    }
     let mut diff = 0u8;
-    for i in 0..a.len() { diff |= a[i] ^ b[i]; }
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
     diff == 0
 }
 
 /// 判断文件是否明文 SQLite（前 16 字节魔数）。
 pub fn is_plain_sqlite(path: &Path) -> bool {
-    let Ok(mut f) = File::open(path) else { return false; };
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
     let mut head = [0u8; 16];
-    if f.read_exact(&mut head).is_err() { return false; }
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
     &head == b"SQLite format 3\0"
 }
 
 /// 读取加密库文件名后 1024 字节的 salt。
 pub fn read_salt(path: &Path) -> CoreResult<[u8; 16]> {
     let mut f = File::open(path).map_err(CoreError::Io)?;
-    f.seek(SeekFrom::Start(NT_HEADER_LEN)).map_err(CoreError::Io)?;
+    f.seek(SeekFrom::Start(NT_HEADER_LEN))
+        .map_err(CoreError::Io)?;
     let mut salt = [0u8; 16];
-    f.read_exact(&mut salt).map_err(|_| CoreError::NotNtDatabase(format!("{} 文件过短或无法读取 salt", path.display())))?;
+    f.read_exact(&mut salt).map_err(|_| {
+        CoreError::NotNtDatabase(format!("{} 文件过短或无法读取 salt", path.display()))
+    })?;
     Ok(salt)
 }
 
@@ -141,11 +183,19 @@ pub fn validate_nt_file(path: &Path) -> CoreResult<u64> {
     let meta = std::fs::metadata(path).map_err(CoreError::Io)?;
     let len = meta.len();
     if len < NT_HEADER_LEN + CIPHER_PAGE_SIZE as u64 {
-        return Err(CoreError::NotNtDatabase(format!("{} 文件过短（{} 字节）", path.display(), len)));
+        return Err(CoreError::NotNtDatabase(format!(
+            "{} 文件过短（{} 字节）",
+            path.display(),
+            len
+        )));
     }
     let body = len - NT_HEADER_LEN;
     if body % CIPHER_PAGE_SIZE as u64 != 0 {
-        return Err(CoreError::NotNtDatabase(format!("{} 解密体长度 {} 不是 4096 的整数倍", path.display(), body)));
+        return Err(CoreError::NotNtDatabase(format!(
+            "{} 解密体长度 {} 不是 4096 的整数倍",
+            path.display(),
+            body
+        )));
     }
     Ok(len)
 }
@@ -191,12 +241,22 @@ impl EncryptedConnection {
         };
         // 打开后强制只读/内存临时表
         let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;");
-        Ok(Self { conn: Some(conn), vfs, state })
+        Ok(Self {
+            conn: Some(conn),
+            vfs,
+            state,
+        })
     }
 
-    pub fn connection(&self) -> &Connection { self.conn.as_ref().expect("connection alive") }
-    pub fn vfs_state(&self) -> &Arc<VfsState> { &self.state }
-    pub fn vfs_name(&self) -> &str { self.vfs.name() }
+    pub fn connection(&self) -> &Connection {
+        self.conn.as_ref().expect("connection alive")
+    }
+    pub fn vfs_state(&self) -> &Arc<VfsState> {
+        &self.state
+    }
+    pub fn vfs_name(&self) -> &str {
+        self.vfs.name()
+    }
 }
 
 impl Drop for EncryptedConnection {
@@ -210,17 +270,24 @@ impl Drop for EncryptedConnection {
 fn map_vfs_error(err: crate::vfs_offset::VfsError) -> CoreError {
     match err {
         crate::vfs_offset::VfsError::HmacFail(pgno) => {
-            if pgno == 1 { CoreError::WrongKey("第 1 页 HMAC 校验失败（密钥错误）".into()) }
-            else { CoreError::DatabaseCorrupt(format!("第 {} 页 HMAC 校验失败（坏页）", pgno)) }
+            if pgno == 1 {
+                CoreError::WrongKey("第 1 页 HMAC 校验失败（密钥错误）".into())
+            } else {
+                CoreError::DatabaseCorrupt(format!("第 {} 页 HMAC 校验失败（坏页）", pgno))
+            }
         }
-        crate::vfs_offset::VfsError::Io(m) => CoreError::Io(std::io::Error::new(std::io::ErrorKind::Other, m)),
+        crate::vfs_offset::VfsError::Io(m) => {
+            CoreError::Io(std::io::Error::new(std::io::ErrorKind::Other, m))
+        }
         crate::vfs_offset::VfsError::BadFile(m) => CoreError::NotNtDatabase(m),
     }
 }
 
 /// 校验密钥并检查关键表是否存在（不扫描大表）。
 pub fn validate_nt_connection(conn: &Connection, state: &VfsState) -> CoreResult<()> {
-    let probe = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0));
+    let probe = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    });
     match probe {
         Ok(_) => {}
         Err(e) => {
@@ -234,17 +301,27 @@ pub fn validate_nt_connection(conn: &Connection, state: &VfsState) -> CoreResult
 }
 
 /// 兼容打开：明文库走普通只读 immutable，加密库走页解密 VFS。
-pub fn open_database_connection(path: &Path, key: Option<&Passphrase>) -> CoreResult<Box<dyn ReadOnlyConn>> {
+pub fn open_database_connection(
+    path: &Path,
+    key: Option<&Passphrase>,
+) -> CoreResult<Box<dyn ReadOnlyConn>> {
     if is_plain_sqlite(path) {
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let uri = format!("file:{}?immutable=1", abs.to_string_lossy().replace('\\', "/"));
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
+        let uri = format!(
+            "file:{}?immutable=1",
+            abs.to_string_lossy().replace('\\', "/")
+        );
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
         let conn = Connection::open_with_flags(&uri, flags).map_err(CoreError::classify_sqlite)?;
         let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;");
         return Ok(Box::new(PlainConnection { conn: Some(conn) }));
     }
     // 若是加密库但没提供 key
-    let pass = key.ok_or_else(|| CoreError::MissingKey { path: path.display().to_string() })?;
+    let pass = key.ok_or_else(|| CoreError::MissingKey {
+        path: path.display().to_string(),
+    })?;
     let enc = EncryptedConnection::open(path, pass.as_slice())?;
     validate_nt_connection(enc.connection(), enc.vfs_state())?;
     Ok(Box::new(enc))
@@ -255,18 +332,26 @@ pub trait ReadOnlyConn: Send {
     fn conn(&self) -> &Connection;
 }
 
-struct PlainConnection { conn: Option<Connection> }
+struct PlainConnection {
+    conn: Option<Connection>,
+}
 
 impl ReadOnlyConn for PlainConnection {
-    fn conn(&self) -> &Connection { self.conn.as_ref().expect("connection alive") }
+    fn conn(&self) -> &Connection {
+        self.conn.as_ref().expect("connection alive")
+    }
 }
 
 impl ReadOnlyConn for EncryptedConnection {
-    fn conn(&self) -> &Connection { EncryptedConnection::connection(self) }
+    fn conn(&self) -> &Connection {
+        EncryptedConnection::connection(self)
+    }
 }
 
 impl Drop for PlainConnection {
-    fn drop(&mut self) { let _ = self.conn.take(); }
+    fn drop(&mut self) {
+        let _ = self.conn.take();
+    }
 }
 
 #[cfg(test)]

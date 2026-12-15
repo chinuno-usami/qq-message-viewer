@@ -17,8 +17,16 @@ pub fn base64_encode(data: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(BASE64_TABLE[((n >> 18) & 63) as usize] as char);
         out.push(BASE64_TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 { out.push(BASE64_TABLE[((n >> 6) & 63) as usize] as char); } else { out.push('='); }
-        if chunk.len() > 2 { out.push(BASE64_TABLE[(n & 63) as usize] as char); } else { out.push('='); }
+        if chunk.len() > 1 {
+            out.push(BASE64_TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
     }
     out
 }
@@ -50,7 +58,11 @@ enum MediaMode<'a> {
 }
 
 fn mime_for_ext(name: &str) -> &'static str {
-    let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
     match ext.as_str() {
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
@@ -67,7 +79,11 @@ fn file_uri(path: &str) -> String {
     let mut out = String::from("file:///");
     let trimmed = p.trim_start_matches('/');
     for c in trimmed.chars() {
-        if c == ' ' { out.push_str("%20"); } else { out.push(c); }
+        if c == ' ' {
+            out.push_str("%20");
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -76,65 +92,148 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
     for seg in segs {
         match seg {
             Segment::Text { text, .. } => {
-                let _ = write!(out, "<div class=\"text\">{}</div>", html_escape(text).replace('\n', "<br>"));
+                let _ = write!(
+                    out,
+                    "<div class=\"text\">{}</div>",
+                    html_escape(text).replace('\n', "<br>")
+                );
             }
-            Segment::Image { md5, file_name, local_path, width, height, .. } => {
+            Segment::Image {
+                md5,
+                file_name,
+                local_path,
+                width,
+                height,
+                ..
+            } => {
                 let resolved = local_path.as_deref().filter(|p| Path::new(p).is_file());
                 if let Some(path) = resolved {
-                    let name = if file_name.is_empty() { path } else { file_name.as_str() };
+                    let name = if file_name.is_empty() {
+                        path
+                    } else {
+                        file_name.as_str()
+                    };
                     let mime = mime_for_ext(name);
                     if mime.starts_with("image/") {
                         match mode {
                             MediaMode::File => {
-                                let _ = write!(out, "<div class=\"media\"><img src=\"{}\" alt=\"{}\"{}></div>",
+                                let _ = write!(
+                                    out,
+                                    "<div class=\"media\"><img src=\"{}\" alt=\"{}\"{}></div>",
                                     html_escape(&file_uri(path)),
                                     html_escape(name),
-                                    if *width > 0 && *height > 0 { format!(" width=\"{}\" height=\"{}\" style=\"max-width:320px;height:auto\"", width.min(&320), height) } else { " style=\"max-width:320px\"".into() });
+                                    if *width > 0 && *height > 0 {
+                                        format!(" width=\"{}\" height=\"{}\" style=\"max-width:320px;height:auto\"", width.min(&320), height)
+                                    } else {
+                                        " style=\"max-width:320px\"".into()
+                                    }
+                                );
                             }
                             MediaMode::Mhtml(resources) => {
                                 if let Ok(bytes) = std::fs::read(path) {
                                     let cid = format!("img{}", resources.len());
-                                    resources.push(Resource { cid: cid.clone(), mime: mime.to_string(), bytes });
+                                    resources.push(Resource {
+                                        cid: cid.clone(),
+                                        mime: mime.to_string(),
+                                        bytes,
+                                    });
                                     let _ = write!(out, "<div class=\"media\"><img src=\"cid:{}\" alt=\"{}\" style=\"max-width:320px;height:auto\"></div>", cid, html_escape(name));
                                 } else {
-                                    let _ = write!(out, "<div class=\"placeholder\">[图片 {} 读取失败]</div>", html_escape(name));
+                                    let _ = write!(
+                                        out,
+                                        "<div class=\"placeholder\">[图片 {} 读取失败]</div>",
+                                        html_escape(name)
+                                    );
                                 }
                             }
                         }
                         continue;
                     }
                 }
-                let _ = write!(out, "<div class=\"placeholder\">[图片 {} {}x{} md5={}]</div>",
-                    html_escape(file_name), width, height, html_escape(md5));
+                let _ = write!(
+                    out,
+                    "<div class=\"placeholder\">[图片 {} {}x{} md5={}]</div>",
+                    html_escape(file_name),
+                    width,
+                    height,
+                    html_escape(md5)
+                );
             }
-            Segment::File { name, size, md5, local_path, .. } => {
+            Segment::File {
+                name,
+                size,
+                md5,
+                local_path,
+                ..
+            } => {
                 let _ = write!(out, "<div class=\"card\"><b>文件</b> {} <span class=\"meta\">{} bytes · md5={}</span>{}</div>",
                     html_escape(name), size, html_escape(md5),
                     local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
             }
-            Segment::Voice { md5, file_name, duration_ms, local_path, .. } => {
+            Segment::Voice {
+                md5,
+                file_name,
+                duration_ms,
+                local_path,
+                ..
+            } => {
                 let _ = write!(out, "<div class=\"card\"><b>语音</b> {} <span class=\"meta\">{} · md5={}</span>{}</div>",
                     html_escape(file_name),
                     duration_ms.map(|d| format!("{:.1}s", d as f64 / 1000.0)).unwrap_or_default(),
                     html_escape(md5),
                     local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
             }
-            Segment::Video { file_name, md5, width, height, duration, local_path, .. } => {
+            Segment::Video {
+                file_name,
+                md5,
+                width,
+                height,
+                duration,
+                local_path,
+                ..
+            } => {
                 let _ = write!(out, "<div class=\"card\"><b>视频</b> {} <span class=\"meta\">{}x{} · {}s · md5={}</span>{}</div>",
                     html_escape(file_name), width, height, duration.unwrap_or(0), html_escape(md5),
                     local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
             }
             Segment::Face { id, text } => {
-                let _ = write!(out, "<div class=\"card\">[QQ表情 {} {}]</div>", id, html_escape(text));
+                let _ = write!(
+                    out,
+                    "<div class=\"card\">[QQ表情 {} {}]</div>",
+                    id,
+                    html_escape(text)
+                );
             }
             Segment::MarketFace { name, pack_id, .. } => {
-                let _ = write!(out, "<div class=\"card\">[商城表情 {} pack={}]</div>", html_escape(name), html_escape(pack_id));
+                let _ = write!(
+                    out,
+                    "<div class=\"card\">[商城表情 {} pack={}]</div>",
+                    html_escape(name),
+                    html_escape(pack_id)
+                );
             }
-            Segment::Reply { target_msg_id, target_time, summary, sender_name, inner, .. } => {
+            Segment::Reply {
+                target_msg_id,
+                target_time,
+                summary,
+                sender_name,
+                inner,
+                ..
+            } => {
                 out.push_str("<blockquote class=\"reply\">");
-                let _ = write!(out, "<div class=\"reply-head\">引用 #{} {} {}</div>", target_msg_id, fmt_time(*target_time), html_escape(sender_name));
+                let _ = write!(
+                    out,
+                    "<div class=\"reply-head\">引用 #{} {} {}</div>",
+                    target_msg_id,
+                    fmt_time(*target_time),
+                    html_escape(sender_name)
+                );
                 if !summary.is_empty() {
-                    let _ = write!(out, "<div class=\"reply-body\">{}</div>", html_escape(summary));
+                    let _ = write!(
+                        out,
+                        "<div class=\"reply-body\">{}</div>",
+                        html_escape(summary)
+                    );
                 } else {
                     render_segments(mode, inner, out);
                 }
@@ -145,27 +244,68 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
             }
             Segment::Forward { json } => {
                 let mut preview = json.chars().take(300).collect::<String>();
-                if json.chars().count() > 300 { preview.push('…'); }
-                let _ = write!(out, "<div class=\"card\"><b>合并转发/卡片</b><pre class=\"json\">{}</pre></div>", html_escape(&preview));
+                if json.chars().count() > 300 {
+                    preview.push('…');
+                }
+                let _ = write!(
+                    out,
+                    "<div class=\"card\"><b>合并转发/卡片</b><pre class=\"json\">{}</pre></div>",
+                    html_escape(&preview)
+                );
             }
             Segment::RichText { text } => {
-                let _ = write!(out, "<div class=\"text\">{}</div>", html_escape(text).replace('\n', "<br>"));
+                let _ = write!(
+                    out,
+                    "<div class=\"text\">{}</div>",
+                    html_escape(text).replace('\n', "<br>")
+                );
             }
             Segment::Ark { xml, name } => {
-                let brief = extract_xml_attr(xml, "brief").unwrap_or_else(|| xml.chars().take(120).collect());
-                let _ = write!(out, "<div class=\"card\"><b>卡片</b> {} <span class=\"meta\">{}</span></div>", html_escape(&brief), html_escape(name));
+                let brief = extract_xml_attr(xml, "brief")
+                    .unwrap_or_else(|| xml.chars().take(120).collect());
+                let _ = write!(
+                    out,
+                    "<div class=\"card\"><b>卡片</b> {} <span class=\"meta\">{}</span></div>",
+                    html_escape(&brief),
+                    html_escape(name)
+                );
             }
             Segment::RedBag { summary } => {
-                let _ = write!(out, "<div class=\"card\"><b>红包</b> {}</div>", html_escape(summary));
+                let _ = write!(
+                    out,
+                    "<div class=\"card\"><b>红包</b> {}</div>",
+                    html_escape(summary)
+                );
             }
-            Segment::Call { call_type, duration, summary } => {
-                let _ = write!(out, "<div class=\"card\"><b>通话</b> type={} {}s {}</div>", call_type, duration, html_escape(summary));
+            Segment::Call {
+                call_type,
+                duration,
+                summary,
+            } => {
+                let _ = write!(
+                    out,
+                    "<div class=\"card\"><b>通话</b> type={} {}s {}</div>",
+                    call_type,
+                    duration,
+                    html_escape(summary)
+                );
             }
-            Segment::Unknown { content_type, raw_len } => {
-                let _ = write!(out, "<div class=\"placeholder\">[未知消息段 type={} {} bytes]</div>", content_type, raw_len);
+            Segment::Unknown {
+                content_type,
+                raw_len,
+            } => {
+                let _ = write!(
+                    out,
+                    "<div class=\"placeholder\">[未知消息段 type={} {} bytes]</div>",
+                    content_type, raw_len
+                );
             }
             Segment::Corrupted { msg_id } => {
-                let _ = write!(out, "<div class=\"placeholder\">[消息内容损坏 #{}]</div>", msg_id);
+                let _ = write!(
+                    out,
+                    "<div class=\"placeholder\">[消息内容损坏 #{}]</div>",
+                    msg_id
+                );
             }
         }
     }
@@ -180,7 +320,13 @@ fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
 }
 
 fn render_message(mode: &mut MediaMode<'_>, m: &Message, out: &mut String) {
-    let cls = if m.is_self { "msg self" } else if m.sender_uid.is_empty() { "msg system" } else { "msg other" };
+    let cls = if m.is_self {
+        "msg self"
+    } else if m.sender_uid.is_empty() {
+        "msg system"
+    } else {
+        "msg other"
+    };
     let who = if m.is_self {
         "我".to_string()
     } else if !m.sender_card.is_empty() {
@@ -263,7 +409,11 @@ pub fn export_mhtml_file(path: &Path, session: &Session, messages: &[Message]) -
     let boundary = "----=_NextPart_QQ_VIEWER";
     let mut out = String::new();
     out.push_str("MIME-Version: 1.0\r\n");
-    let _ = write!(out, "Content-Type: multipart/related; boundary=\"{}\"; type=\"text/html\"\r\n\r\n", boundary);
+    let _ = write!(
+        out,
+        "Content-Type: multipart/related; boundary=\"{}\"; type=\"text/html\"\r\n\r\n",
+        boundary
+    );
     let _ = write!(out, "--{}\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 8bit\r\nContent-Location: https://qq-viewer.local/index.html\r\n\r\n", boundary);
     out.push_str(&html);
     out.push_str("\r\n");
@@ -281,7 +431,9 @@ pub fn export_mhtml_file(path: &Path, session: &Session, messages: &[Message]) -
 }
 
 fn fmt_time(ts: i64) -> String {
-    if ts <= 0 { return "-".into(); }
+    if ts <= 0 {
+        return "-".into();
+    }
     let secs = ts + 8 * 3600;
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
@@ -312,13 +464,39 @@ mod tests {
 
     #[test]
     fn html_escapes_and_renders() {
-        let sid = crate::model::SessionId { table: "c2c_msg_table".into(), chat_id: 1, peer_uid: "u".into(), peer_qq: 2 };
-        let session = Session { id: sid.clone(), kind: crate::model::SessionKind::C2c, title: "<聊天>".into(), last_msg_time: 0, last_msg_id: 0, msg_count: 1, damaged: false };
+        let sid = crate::model::SessionId {
+            table: "c2c_msg_table".into(),
+            chat_id: 1,
+            peer_uid: "u".into(),
+            peer_qq: 2,
+        };
+        let session = Session {
+            id: sid.clone(),
+            kind: crate::model::SessionKind::C2c,
+            title: "<聊天>".into(),
+            last_msg_time: 0,
+            last_msg_id: 0,
+            msg_count: 1,
+            damaged: false,
+        };
         let msg = Message {
-            msg_id: 1, seq: 1, session: sid, time: 1700000000, date_bucket: 0,
-            sender_uid: "u_x".into(), sender_qq: 2, sender_name: "a<b".into(), sender_card: String::new(),
-            is_self: false, outer_type: 2, chat_type: 1,
-            segments: vec![Segment::Text { text: "hi <script>\nline2".into(), at_qq: None, at_uid: None }],
+            msg_id: 1,
+            seq: 1,
+            session: sid,
+            time: 1700000000,
+            date_bucket: 0,
+            sender_uid: "u_x".into(),
+            sender_qq: 2,
+            sender_name: "a<b".into(),
+            sender_card: String::new(),
+            is_self: false,
+            outer_type: 2,
+            chat_type: 1,
+            segments: vec![Segment::Text {
+                text: "hi <script>\nline2".into(),
+                at_qq: None,
+                at_uid: None,
+            }],
         };
         let html = render_html(&session, &[msg]);
         assert!(html.contains("&lt;聊天&gt;"));

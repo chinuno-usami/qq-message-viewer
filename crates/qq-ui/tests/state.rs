@@ -8,8 +8,16 @@ use qq_ui::UiState;
 use rusqlite::Connection;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("qq-ui-test-{}-{}-{}", tag, std::process::id(), nanos));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "qq-ui-test-{}-{}-{}",
+        tag,
+        std::process::id(),
+        nanos
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -18,14 +26,27 @@ fn varint(mut v: u64) -> Vec<u8> {
     loop {
         let mut b = (v & 0x7f) as u8;
         v >>= 7;
-        if v != 0 { b |= 0x80; }
+        if v != 0 {
+            b |= 0x80;
+        }
         out.push(b);
-        if v == 0 { break; }
+        if v == 0 {
+            break;
+        }
     }
     out
 }
-fn f_varint(num: u32, v: u64) -> Vec<u8> { let mut o = varint(((num as u64) << 3) | 0); o.extend(varint(v)); o }
-fn f_bytes(num: u32, data: &[u8]) -> Vec<u8> { let mut o = varint(((num as u64) << 3) | 2); o.extend(varint(data.len() as u64)); o.extend_from_slice(data); o }
+fn f_varint(num: u32, v: u64) -> Vec<u8> {
+    let mut o = varint(((num as u64) << 3) | 0);
+    o.extend(varint(v));
+    o
+}
+fn f_bytes(num: u32, data: &[u8]) -> Vec<u8> {
+    let mut o = varint(((num as u64) << 3) | 2);
+    o.extend(varint(data.len() as u64));
+    o.extend_from_slice(data);
+    o
+}
 fn body_text(s: &str) -> Vec<u8> {
     let mut c = f_varint(45002, 1);
     c.extend(f_bytes(45101, s.as_bytes()));
@@ -35,7 +56,8 @@ fn body_text(s: &str) -> Vec<u8> {
 fn build_db(dir: &Path) -> PathBuf {
     let path = dir.join("nt_msg.db");
     let conn = Connection::open(&path).unwrap();
-    conn.execute_batch(r#"
+    conn.execute_batch(
+        r#"
 CREATE TABLE c2c_msg_table(
   [40001] INTEGER PRIMARY KEY,
   [40003] INTEGER,[40010] INTEGER,[40011] INTEGER,
@@ -44,19 +66,49 @@ CREATE TABLE c2c_msg_table(
   [40090] TEXT,[40093] TEXT,[40800] BLOB
 );
 CREATE INDEX c2c_msg_table_idx40027_40050 ON c2c_msg_table([40027],[40050]);
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let insert = "INSERT INTO c2c_msg_table VALUES (?1,?2,1,2,?3,?4,?5,?6,?7,?8,?9,'',?10,?11)";
     for i in 1..=5i64 {
         let sender = if i % 2 == 1 { "u_me" } else { "u_alice" };
         let qq = if i % 2 == 1 { 1 } else { 1001 };
-        conn.execute(insert, rusqlite::params![
-            i, i, sender, "u_alice", 10i64, 1001i64, qq, 1000 + i * 1000, 1000, "Alice", body_text(&format!("hello {}", i))
-        ]).unwrap();
+        conn.execute(
+            insert,
+            rusqlite::params![
+                i,
+                i,
+                sender,
+                "u_alice",
+                10i64,
+                1001i64,
+                qq,
+                1000 + i * 1000,
+                1000,
+                "Alice",
+                body_text(&format!("hello {}", i))
+            ],
+        )
+        .unwrap();
     }
     // 第二个会话，确保 self_uid 启发式稳定
-    conn.execute(insert, rusqlite::params![
-        10i64, 1i64, "u_me", "u_bob", 11i64, 1002i64, 1i64, 2000i64, 2000i64, "Bob", body_text("second session")
-    ]).unwrap();
+    conn.execute(
+        insert,
+        rusqlite::params![
+            10i64,
+            1i64,
+            "u_me",
+            "u_bob",
+            11i64,
+            1002i64,
+            1i64,
+            2000i64,
+            2000i64,
+            "Bob",
+            body_text("second session")
+        ],
+    )
+    .unwrap();
     drop(conn);
     path
 }
@@ -80,23 +132,39 @@ fn state_paging_search_and_export() {
     assert_eq!(state.messages[1].msg_id, 5);
     assert!(state.has_more_older);
     assert_eq!(state.load_older().unwrap(), 2);
-    assert_eq!(state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+    assert_eq!(
+        state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![2, 3, 4, 5]
+    );
     assert_eq!(state.load_older().unwrap(), 1);
-    assert_eq!(state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
 
     // 时间跳转包含目标时间最近一页，并可向新加载
     state.jump_to_time(4000).unwrap();
-    assert_eq!(state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(
+        state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
     assert!(state.has_more_older);
     assert!(state.has_more_newer);
     assert_eq!(state.load_newer().unwrap(), 2);
-    assert_eq!(state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+    assert_eq!(
+        state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![2, 3, 4, 5]
+    );
     assert!(!state.has_more_newer);
 
     // 搜索
     assert_eq!(state.search_current("hello", 10).unwrap(), 5);
     assert_eq!(state.search_results[0].msg_id, 5);
-    let filter = SearchFilter { keyword: Some("hello".into()), sender_uid: Some("u_me".into()), ..Default::default() };
+    let filter = SearchFilter {
+        keyword: Some("hello".into()),
+        sender_uid: Some("u_me".into()),
+        ..Default::default()
+    };
     assert_eq!(state.search_current_with(&filter, 10).unwrap(), 3);
     state.clear_search();
     assert!(state.search_results.is_empty());
@@ -128,9 +196,19 @@ fn state_paging_search_and_export() {
     state.open_search_cache(&cache_path).unwrap();
     let build = state.sync_search_cache(&CacheBuildOptions::new()).unwrap();
     assert_eq!(build.messages_added, 6);
-    assert_eq!(state.search_cached("hello", &CacheSearchFilter::default(), 10).unwrap(), 5);
+    assert_eq!(
+        state
+            .search_cached("hello", &CacheSearchFilter::default(), 10)
+            .unwrap(),
+        5
+    );
     assert_eq!(state.cache_results[0].msg_id, 5);
-    assert_eq!(state.search_cached("second", &CacheSearchFilter::default(), 10).unwrap(), 1);
+    assert_eq!(
+        state
+            .search_cached("second", &CacheSearchFilter::default(), 10)
+            .unwrap(),
+        1
+    );
     state.clear_cache_results();
     assert!(state.cache_results.is_empty());
 

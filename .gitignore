@@ -19,3 +19,6 @@ viewer-cache.sqlite
 /nt_data/
 /native/
 /.cargo/
+
+# 便携打包输出
+/dist/

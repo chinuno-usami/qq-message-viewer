@@ -83,7 +83,13 @@ pub struct CacheBuildOptions {
 }
 
 impl CacheBuildOptions {
-    pub fn new() -> Self { Self { max_messages: None, max_sessions: None, page_size: 512 } }
+    pub fn new() -> Self {
+        Self {
+            max_messages: None,
+            max_sessions: None,
+            page_size: 512,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -137,44 +143,71 @@ impl SearchCache {
             }
         }
         let conn = Connection::open(path).map_err(CoreError::classify_sqlite)?;
-        let _ = conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;");
-        let cache = Self { conn, path: path.to_path_buf() };
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;",
+        );
+        let cache = Self {
+            conn,
+            path: path.to_path_buf(),
+        };
         cache.ensure_schema()?;
         Ok(cache)
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory().map_err(CoreError::classify_sqlite)?;
-        let cache = Self { conn, path: PathBuf::from(":memory:") };
+        let cache = Self {
+            conn,
+            path: PathBuf::from(":memory:"),
+        };
         cache.ensure_schema()?;
         Ok(cache)
     }
 
     fn ensure_schema(&self) -> CoreResult<()> {
-        self.conn.execute_batch(SCHEMA_SQL).map_err(CoreError::classify_sqlite)?;
-        self.conn.execute_batch(FTS_SQL).map_err(CoreError::classify_sqlite)?;
+        self.conn
+            .execute_batch(SCHEMA_SQL)
+            .map_err(CoreError::classify_sqlite)?;
+        self.conn
+            .execute_batch(FTS_SQL)
+            .map_err(CoreError::classify_sqlite)?;
         Ok(())
     }
 
-    pub fn path(&self) -> &Path { &self.path }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 
     pub fn clear(&mut self) -> CoreResult<()> {
         self.conn.execute_batch(
             "DROP TABLE IF EXISTS cached_messages_fts; DELETE FROM cached_messages; DELETE FROM cached_sessions;"
         ).map_err(CoreError::classify_sqlite)?;
-        self.conn.execute_batch(SCHEMA_SQL).map_err(CoreError::classify_sqlite)?;
-        self.conn.execute_batch(FTS_SQL).map_err(CoreError::classify_sqlite)?;
+        self.conn
+            .execute_batch(SCHEMA_SQL)
+            .map_err(CoreError::classify_sqlite)?;
+        self.conn
+            .execute_batch(FTS_SQL)
+            .map_err(CoreError::classify_sqlite)?;
         Ok(())
     }
 
     pub fn stats(&self) -> CoreResult<CacheStats> {
-        let messages: i64 = self.conn.query_row("SELECT count(*) FROM cached_messages", [], |r| r.get(0))
+        let messages: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM cached_messages", [], |r| r.get(0))
             .map_err(CoreError::classify_sqlite)?;
-        let sessions: i64 = self.conn.query_row("SELECT count(*) FROM cached_sessions", [], |r| r.get(0))
+        let sessions: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM cached_sessions", [], |r| r.get(0))
             .map_err(CoreError::classify_sqlite)?;
-        let incomplete_sessions: i64 = self.conn.query_row(
-            "SELECT count(*) FROM cached_sessions WHERE complete=0", [], |r| r.get(0)
-        ).map_err(CoreError::classify_sqlite)?;
+        let incomplete_sessions: i64 = self
+            .conn
+            .query_row(
+                "SELECT count(*) FROM cached_sessions WHERE complete=0",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(CoreError::classify_sqlite)?;
         Ok(CacheStats {
             messages,
             sessions,
@@ -184,26 +217,44 @@ impl SearchCache {
     }
 
     /// 从主库同步到缓存（可重复调用：已完成会话只增量追加新消息，未完成会话继续向旧补齐）。
-    pub fn sync_db(&mut self, db: &NtDatabase, options: &CacheBuildOptions) -> CoreResult<CacheBuildStats> {
+    pub fn sync_db(
+        &mut self,
+        db: &NtDatabase,
+        options: &CacheBuildOptions,
+    ) -> CoreResult<CacheBuildStats> {
         let sessions = db.list_sessions()?;
-        let mut stats = CacheBuildStats { sessions_total: sessions.len(), ..Default::default() };
+        let mut stats = CacheBuildStats {
+            sessions_total: sessions.len(),
+            ..Default::default()
+        };
         let page_size = options.page_size.max(1);
         let mut added = 0usize;
         for session in sessions.iter() {
             if let Some(max_s) = options.max_sessions {
-                if stats.sessions_processed >= max_s { stats.truncated = true; break; }
+                if stats.sessions_processed >= max_s {
+                    stats.truncated = true;
+                    break;
+                }
             }
             let budget = options.max_messages.map(|m| m.saturating_sub(added));
-            if budget == Some(0) { stats.truncated = true; break; }
+            if budget == Some(0) {
+                stats.truncated = true;
+                break;
+            }
             let (n, truncated, damaged) = self.sync_session(db, session, page_size, budget)?;
             added += n;
             stats.messages_added = added;
             stats.sessions_processed += 1;
             stats.truncated |= truncated;
-            if damaged { stats.damaged_sessions += 1; }
+            if damaged {
+                stats.damaged_sessions += 1;
+            }
             if truncated {
                 // 当前会话未处理完，或达到全局预算
-                if options.max_messages.is_some() { stats.truncated = true; break; }
+                if options.max_messages.is_some() {
+                    stats.truncated = true;
+                    break;
+                }
             }
         }
         Ok(stats)
@@ -244,10 +295,15 @@ impl SearchCache {
     }
 
     fn insert_messages(&mut self, messages: &[Message]) -> CoreResult<usize> {
-        if messages.is_empty() { return Ok(0); }
+        if messages.is_empty() {
+            return Ok(0);
+        }
         let mut added = 0usize;
         {
-            let tx = self.conn.transaction().map_err(CoreError::classify_sqlite)?;
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(CoreError::classify_sqlite)?;
             for m in messages {
                 let text = message_plain_text(m);
                 let changed = tx.execute(
@@ -263,7 +319,8 @@ impl SearchCache {
                     tx.execute(
                         "INSERT INTO cached_messages_fts(rowid,text) VALUES(?1,?2)",
                         params![m.msg_id, text],
-                    ).map_err(CoreError::classify_sqlite)?;
+                    )
+                    .map_err(CoreError::classify_sqlite)?;
                     added += 1;
                 }
             }
@@ -273,7 +330,13 @@ impl SearchCache {
     }
 
     /// 返回 `(added, truncated, damaged)`。
-    fn sync_session(&mut self, db: &NtDatabase, session: &Session, page_size: usize, budget: Option<usize>) -> CoreResult<(usize, bool, bool)> {
+    fn sync_session(
+        &mut self,
+        db: &NtDatabase,
+        session: &Session,
+        page_size: usize,
+        budget: Option<usize>,
+    ) -> CoreResult<(usize, bool, bool)> {
         let mut added = 0usize;
         let mut damaged = false;
         let mut budget_left = budget;
@@ -283,27 +346,42 @@ impl SearchCache {
         if let Some(mut cur) = cursor.clone() {
             if cur.complete {
                 let mut anchor = PageAnchor::After(Cursor {
-                    time: cur.newest_time, seq: cur.newest_seq, msg_id: cur.newest_msg_id,
+                    time: cur.newest_time,
+                    seq: cur.newest_seq,
+                    msg_id: cur.newest_msg_id,
                 });
                 let mut truncated = false;
                 loop {
                     let want = match budget_left {
-                        Some(0) => { truncated = true; break; }
+                        Some(0) => {
+                            truncated = true;
+                            break;
+                        }
                         Some(n) => page_size.min(n),
                         None => page_size,
                     };
                     let page = db.fetch_page(session, anchor, want)?;
                     damaged |= page.damaged;
-                    if page.messages.is_empty() { break; }
+                    if page.messages.is_empty() {
+                        break;
+                    }
                     let n = self.insert_messages(&page.messages)?;
                     added += n;
-                    if let Some(b) = budget_left.as_mut() { *b = b.saturating_sub(n); }
+                    if let Some(b) = budget_left.as_mut() {
+                        *b = b.saturating_sub(n);
+                    }
                     let last = page.messages.last().unwrap();
                     cur.newest_time = last.time;
                     cur.newest_seq = last.seq;
                     cur.newest_msg_id = last.msg_id;
-                    if !page.has_more { break; }
-                    anchor = PageAnchor::After(Cursor { time: last.time, seq: last.seq, msg_id: last.msg_id });
+                    if !page.has_more {
+                        break;
+                    }
+                    anchor = PageAnchor::After(Cursor {
+                        time: last.time,
+                        seq: last.seq,
+                        msg_id: last.msg_id,
+                    });
                 }
                 self.save_cursor(session, &cur)?;
                 return Ok((added, truncated, damaged));
@@ -324,15 +402,21 @@ impl SearchCache {
                 if page.messages.is_empty() {
                     let empty = SessionCursor {
                         complete: true,
-                        newest_time: 0, newest_seq: 0, newest_msg_id: 0,
-                        oldest_time: 0, oldest_seq: 0, oldest_msg_id: 0,
+                        newest_time: 0,
+                        newest_seq: 0,
+                        newest_msg_id: 0,
+                        oldest_time: 0,
+                        oldest_seq: 0,
+                        oldest_msg_id: 0,
                     };
                     self.save_cursor(session, &empty)?;
                     return Ok((added, false, damaged));
                 }
                 let n = self.insert_messages(&page.messages)?;
                 added += n;
-                if let Some(b) = budget_left.as_mut() { *b = b.saturating_sub(n); }
+                if let Some(b) = budget_left.as_mut() {
+                    *b = b.saturating_sub(n);
+                }
                 let newest = page.messages.last().unwrap();
                 let oldest = page.messages.first().unwrap();
                 let c = SessionCursor {
@@ -366,7 +450,9 @@ impl SearchCache {
                     None => page_size,
                 };
                 let anchor = PageAnchor::Before(Cursor {
-                    time: cur.oldest_time, seq: cur.oldest_seq, msg_id: cur.oldest_msg_id,
+                    time: cur.oldest_time,
+                    seq: cur.oldest_seq,
+                    msg_id: cur.oldest_msg_id,
                 });
                 let page = db.fetch_page(session, anchor, want)?;
                 damaged |= page.damaged;
@@ -376,7 +462,9 @@ impl SearchCache {
                 }
                 let n = self.insert_messages(&page.messages)?;
                 added += n;
-                if let Some(b) = budget_left.as_mut() { *b = b.saturating_sub(n); }
+                if let Some(b) = budget_left.as_mut() {
+                    *b = b.saturating_sub(n);
+                }
                 let oldest = page.messages.first().unwrap();
                 cur.oldest_time = oldest.time;
                 cur.oldest_seq = oldest.seq;
@@ -394,9 +482,16 @@ impl SearchCache {
     }
 
     /// 搜索缓存；`limit` 默认 100（0 按 100 处理）。结果按时间/序号倒序（最新命中优先）。
-    pub fn search(&self, query: &str, filter: &CacheSearchFilter, limit: usize) -> CoreResult<Vec<CachedMessage>> {
+    pub fn search(
+        &self,
+        query: &str,
+        filter: &CacheSearchFilter,
+        limit: usize,
+    ) -> CoreResult<Vec<CachedMessage>> {
         let q = query.trim();
-        if q.is_empty() { return Ok(Vec::new()); }
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
         let limit = if limit == 0 { 100 } else { limit.min(2000) };
         let chars = q.chars().count();
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
@@ -440,23 +535,28 @@ impl SearchCache {
         sql.push_str(" ORDER BY m.time DESC, m.seq DESC, m.msg_id DESC LIMIT ?");
         args.push((limit as i64).into());
 
-        let mut stmt = self.conn.prepare(&sql).map_err(CoreError::classify_sqlite)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-            Ok(CachedMessage {
-                msg_id: r.get(0)?,
-                table_name: r.get(1)?,
-                chat_id: r.get(2)?,
-                peer_uid: r.get(3)?,
-                time: r.get(4)?,
-                seq: r.get(5)?,
-                sender_uid: r.get(6)?,
-                sender_qq: r.get(7)?,
-                sender_name: r.get(8)?,
-                sender_card: r.get(9)?,
-                is_self: r.get::<_, i64>(10)? != 0,
-                text: r.get(11)?,
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(CoreError::classify_sqlite)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok(CachedMessage {
+                    msg_id: r.get(0)?,
+                    table_name: r.get(1)?,
+                    chat_id: r.get(2)?,
+                    peer_uid: r.get(3)?,
+                    time: r.get(4)?,
+                    seq: r.get(5)?,
+                    sender_uid: r.get(6)?,
+                    sender_qq: r.get(7)?,
+                    sender_name: r.get(8)?,
+                    sender_card: r.get(9)?,
+                    is_self: r.get::<_, i64>(10)? != 0,
+                    text: r.get(11)?,
+                })
             })
-        }).map_err(CoreError::classify_sqlite)?;
+            .map_err(CoreError::classify_sqlite)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row.map_err(CoreError::classify_sqlite)?);
@@ -469,7 +569,10 @@ fn escape_like(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
-            '\\' | '%' | '_' => { out.push('\\'); out.push(c); }
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
             _ => out.push(c),
         }
     }

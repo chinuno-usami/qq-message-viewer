@@ -7,24 +7,43 @@ use std::path::Path;
 pub struct Passphrase(Vec<u8>);
 
 impl Passphrase {
-    pub fn from_input(input: &str) -> CoreResult<Self> { Ok(Passphrase(parse_passphrase(input)?)) }
+    pub fn from_input(input: &str) -> CoreResult<Self> {
+        Ok(Passphrase(parse_passphrase(input)?))
+    }
     pub fn from_file(path: &Path) -> CoreResult<Self> {
         let text = std::fs::read_to_string(path).map_err(CoreError::Io)?;
         Self::from_input(text.trim())
     }
-    pub fn from_bytes(bytes: Vec<u8>) -> Self { Passphrase(bytes) }
-    pub fn as_slice(&self) -> &[u8] { &self.0 }
-    pub fn len(&self) -> usize { self.0.len() }
-    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Passphrase(bytes)
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
-impl Deref for Passphrase { type Target = [u8]; fn deref(&self) -> &[u8] { &self.0 } }
+impl Deref for Passphrase {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
 impl Drop for Passphrase {
     fn drop(&mut self) {
-        for b in self.0.iter_mut() { *b = 0; }
+        for b in self.0.iter_mut() {
+            *b = 0;
+        }
     }
 }
 impl std::fmt::Debug for Passphrase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Passphrase(<redacted>)") }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Passphrase(<redacted>)")
+    }
 }
 
 /// 密钥输入兼容：
@@ -33,7 +52,9 @@ impl std::fmt::Debug for Passphrase {
 /// - 其他字符串 → 原始字节作为 passphrase
 pub fn parse_passphrase(input: &str) -> CoreResult<Vec<u8>> {
     let s = input.trim();
-    if s.is_empty() { return Err(CoreError::InvalidKey("密钥为空".into())); }
+    if s.is_empty() {
+        return Err(CoreError::InvalidKey("密钥为空".into()));
+    }
     if (s.len() == 32 || s.len() == 64) && s.chars().all(|c| c.is_ascii_hexdigit()) {
         return hex_decode(s).ok_or_else(|| CoreError::InvalidKey("十六进制密钥解码失败".into()));
     }
@@ -41,7 +62,9 @@ pub fn parse_passphrase(input: &str) -> CoreResult<Vec<u8>> {
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 { return None; }
+    if s.len() % 2 != 0 {
+        return None;
+    }
     let mut out = Vec::with_capacity(s.len() / 2);
     let b = s.as_bytes();
     let mut i = 0;
@@ -63,7 +86,9 @@ fn hex_val(c: u8) -> Option<u8> {
 }
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes { s.push_str(&format!("{:02x}", b)); }
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
     s
 }
 
@@ -74,14 +99,17 @@ mod tests {
     fn hex32_decodes_to_16_bytes() {
         let v = parse_passphrase("00112233445566778899aabbccddeeff").unwrap();
         assert_eq!(v.len(), 16);
-        assert_eq!(v[0], 0x00); assert_eq!(v[15], 0xff);
+        assert_eq!(v[0], 0x00);
+        assert_eq!(v[15], 0xff);
     }
     #[test]
     fn plain_string_kept() {
         assert_eq!(parse_passphrase("hello-key").unwrap(), b"hello-key");
     }
     #[test]
-    fn empty_rejected() { assert!(parse_passphrase("  ").is_err()); }
+    fn empty_rejected() {
+        assert!(parse_passphrase("  ").is_err());
+    }
 }
 
 use sha2::{Digest, Sha512};
@@ -104,7 +132,9 @@ pub fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iter: u32, out_len: usiz
         let mut i = 1u32;
         while i < iter {
             u = hmac_sha512(password, &u);
-            for j in 0..64 { t[j] ^= u[j]; }
+            for j in 0..64 {
+                t[j] ^= u[j];
+            }
             i += 1;
         }
         out.extend_from_slice(&t);
@@ -124,7 +154,10 @@ fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
     }
     let mut ipad = [0u8; 128];
     let mut opad = [0u8; 128];
-    for i in 0..128 { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5c; }
+    for i in 0..128 {
+        ipad[i] = k[i] ^ 0x36;
+        opad[i] = k[i] ^ 0x5c;
+    }
     let mut h1 = Sha512::new();
     h1.update(ipad);
     h1.update(msg);
@@ -146,12 +179,18 @@ mod derive_tests {
         let pw = hex_decode("00112233445566778899aabbccddeeff").unwrap();
         let salt: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let got = to_hex(&derive_enc_key(&pw, &salt));
-        assert_eq!(got, "ad061fd699978dae688c9864d855d19a80b093364c3500900fcef61b21e8b62f");
+        assert_eq!(
+            got,
+            "ad061fd699978dae688c9864d855d19a80b093364c3500900fcef61b21e8b62f"
+        );
     }
     #[test]
     fn pbkdf2_ascii_matches_python_vector() {
         let salt: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let got = to_hex(&derive_enc_key(b"hello-key", &salt));
-        assert_eq!(got, "45aa6ca4a33134a7043c53d859d9847d2155760822f1ca8cd34175a745efceee");
+        assert_eq!(
+            got,
+            "45aa6ca4a33134a7043c53d859d9847d2155760822f1ca8cd34175a745efceee"
+        );
     }
 }

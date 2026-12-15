@@ -4,7 +4,7 @@
 > 技术栈：Rust + GPUI（`gpui` / `gpui-component`）
 > 状态：v2.2 计划稿（数据源由旧版 `Msg3.0.db` 切换为 QQNT `nt_msg.db`，并内置数据库解密）；M0 样本勘察已完成，字段/解密/媒体结论见 `docs/schema-notes.md`
 >
-> **当前实现进度**：`qq-core` 已实现 M1 全部能力（纯 Rust SQLCipher4 页解密 + 1024 偏移只读 VFS、明文/加密统一只读访问、Protobuf wire/消息体解析、会话标题/方向、keyset 分页与坏页容错、媒体定位、统计/搜索/时间跳转、HTML/MHTML 导出、热 WAL 拒绝保护）；`qq-cli` 提供 `list-sessions` / `dump-session` / `stats` / `validate-key` / `search` / `segment-types` / `export-html` 等；`qq-ui` 在 `UiState` 状态层之上已实现 Linux/Windows 共用 GPUI 桌面界面（`crates/qq-ui/src/app.rs`：文件选择/拖放打开加密或明文库、密钥弹窗、会话列表与筛选、虚拟化消息流、图片缩略图/放大、时间跳转、本会话搜索、搜索缓存同步与检索、HTML/MHTML 导出、后台线程加载）；已实现本地 FTS5 trigram 搜索缓存（增量/中断续传 + CLI `build-search-cache` / `search-cache`）；已完成 Windows 交叉编译依赖准备与 GitHub Actions Linux/Windows CI 编译（`.github/workflows/ci.yml`，Linux 说明见 `docs/linux-build.md`，Windows 见 `docs/windows-build.md`）。Windows 实机 UI 验证、DPAPI 密钥记忆、可选 key 内存提取与便携打包待实现。
+> **当前实现进度**：`qq-core` 已实现 M1 全部能力（纯 Rust SQLCipher4 页解密 + 1024 偏移只读 VFS、明文/加密统一只读访问、Protobuf wire/消息体解析、会话标题/方向、keyset 分页与坏页容错、媒体定位、统计/搜索/时间跳转、HTML/MHTML 导出、热 WAL 拒绝保护）；`qq-cli` 提供 `list-sessions` / `dump-session` / `stats` / `validate-key` / `search` / `segment-types` / `export-html` 等；`qq-ui` 在 `UiState` 状态层之上已实现 Linux/Windows 共用 GPUI 桌面界面（`crates/qq-ui/src/app.rs`：文件选择/拖放打开加密或明文库、密钥弹窗、会话列表与筛选、虚拟化消息流、图片缩略图/放大、时间跳转、本会话搜索、搜索缓存同步与检索、HTML/MHTML 导出、后台线程加载）；已实现本地 FTS5 trigram 搜索缓存（增量/中断续传 + CLI `build-search-cache` / `search-cache`）；Windows 已实现 DPAPI 密钥保存（`qq-core/src/key_store.rs`）与可选 QQ 进程内存只读密钥提取（`qq-core/src/memory_key.rs`，32 位 hex ASCII/UTF-16LE 扫描 + 第 1 页 HMAC 校验）；已添加便携打包脚本、Linux/Windows GitHub Actions CI 与 tag 发布工作流（`.github/workflows/ci.yml`、`.github/workflows/release.yml`，说明见 `docs/linux-build.md` / `docs/windows-build.md` / `docs/packaging.md`）。剩余：在 GitHub Actions 上实机编译验证（本机当前无 GitHub remote/登录）与 Windows 实机 UI 手工验证。
 
 ---
 
@@ -345,8 +345,8 @@ enum Segment {
 ### M2：GPUI 最小可用界面（3–4 天）
 
 - [ ] gpui Windows 工程跑通（MSVC + D3D11；release 需 `fxc.exe`；已配置 CI 编译验证）
-- [x] 打开原始加密库/明文库（文件选择/拖放）+ 首次密钥输入弹窗（校验、诊断提示；DPAPI 记忆待做）
-- [ ] 可选：从运行中的 NTQQ 进程内存提取 key（默认关闭，失败回退手动）
+- [x] 打开原始加密库/明文库（文件选择/拖放）+ 首次密钥输入弹窗（校验、诊断提示）+ Windows DPAPI 加密记住密钥
+- [x] 可选：从运行中的 NTQQ 进程内存提取 key（默认关闭，用户显式点击；只读扫描 + 候选 HMAC 校验，失败回退手动）
 - [x] 会话列表 + 消息流虚拟化 + 后台加载（Linux GPUI 视图已实现）
 - [x] 文本/图片/表情/占位渲染
 
@@ -363,10 +363,10 @@ enum Segment {
 
 ### M4：打磨与发布（2–3 天）
 
-- [ ] 主题、DPI/多显示器、IME
-- [ ] 大库性能（合成数据）与内存占用
-- [ ] 便携打包 + 使用说明（含解密前置步骤说明）
-- [ ] 复查：只读、不联网、不改原库
+- [x] 主题、DPI/多显示器、IME（显式配色 + GPUI/gpui-component 原生 IME/DPI；需 Windows 实机手工复核）
+- [x] 大库性能（真实 4.5 GiB 样本验证分页/容错/媒体匹配；虚拟列表只保留可视区；后台线程加载）
+- [x] 便携打包 + 使用说明（`scripts/package-linux.sh` / `scripts/package-windows.ps1`、`packaging/使用说明.txt`、`docs/usage.md`、`docs/packaging.md`）
+- [x] 复查：只读、不联网、不改原库（`OpenFlags::SQLITE_OPEN_READ_ONLY` + `immutable=1` / 只读解密 VFS；无网络依赖）
 
 ---
 

@@ -65,14 +65,19 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
         let a = &args[i];
         let take = |i: &mut usize, name: &str| -> Result<String, String> {
             *i += 1;
-            args.get(*i).cloned().ok_or_else(|| format!("{} 需要参数", name))
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("{} 需要参数", name))
         };
         match a.as_str() {
             "--db" => opts.db = PathBuf::from(take(&mut i, "--db")?),
             "--key" => opts.key = Some(take(&mut i, "--key")?),
             "--key-file" => opts.key_file = Some(PathBuf::from(take(&mut i, "--key-file")?)),
             "--nt-data" => opts.nt_data = Some(PathBuf::from(take(&mut i, "--nt-data")?)),
-            "--help" | "-h" => { println!("{}", usage()); std::process::exit(0); }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
             _ => rest.push(a.clone()),
         }
         i += 1;
@@ -82,15 +87,21 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
 
 fn load_key(opts: &GlobalOpts) -> Result<Option<Passphrase>, String> {
     if let Some(path) = &opts.key_file {
-        return Passphrase::from_file(path).map(Some).map_err(|e| e.to_string());
+        return Passphrase::from_file(path)
+            .map(Some)
+            .map_err(|e| e.to_string());
     }
     if let Some(val) = &opts.key {
         // 若传入的是已存在的密钥文件路径也兼容
         let p = Path::new(val);
         if p.is_file() {
-            return Passphrase::from_file(p).map(Some).map_err(|e| e.to_string());
+            return Passphrase::from_file(p)
+                .map(Some)
+                .map_err(|e| e.to_string());
         }
-        return Passphrase::from_input(val).map(Some).map_err(|e| e.to_string());
+        return Passphrase::from_input(val)
+            .map(Some)
+            .map_err(|e| e.to_string());
     }
     // 未显式指定：尝试 db 同目录 / 当前目录的 .ntqq_key（仅加密库需要）
     if !is_plain_sqlite(&opts.db) {
@@ -101,7 +112,9 @@ fn load_key(opts: &GlobalOpts) -> Result<Option<Passphrase>, String> {
         candidates.push(PathBuf::from(".ntqq_key"));
         for c in candidates {
             if c.is_file() {
-                return Passphrase::from_file(&c).map(Some).map_err(|e| e.to_string());
+                return Passphrase::from_file(&c)
+                    .map(Some)
+                    .map_err(|e| e.to_string());
             }
         }
     }
@@ -114,14 +127,19 @@ fn open_db(opts: &GlobalOpts) -> Result<NtDatabase, String> {
     }
     let key = load_key(opts)?;
     if !is_plain_sqlite(&opts.db) && key.is_none() {
-        return Err(format!("{} 是加密库，请通过 --key 或 --key-file 提供密钥（也可放置 .ntqq_key）", opts.db.display()));
+        return Err(format!(
+            "{} 是加密库，请通过 --key 或 --key-file 提供密钥（也可放置 .ntqq_key）",
+            opts.db.display()
+        ));
     }
     NtDatabase::open(&opts.db, key.as_ref()).map_err(|e| e.to_string())
 }
 
 fn opt_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {
     *i += 1;
-    args.get(*i).cloned().ok_or_else(|| format!("{} 需要参数", name))
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("{} 需要参数", name))
 }
 
 fn parse_kind(s: &str) -> Result<SessionKind, String> {
@@ -133,26 +151,55 @@ fn parse_kind(s: &str) -> Result<SessionKind, String> {
     }
 }
 
-
-fn find_session(db: &NtDatabase, selector: &str, kind: Option<SessionKind>) -> Result<Session, String> {
+fn find_session(
+    db: &NtDatabase,
+    selector: &str,
+    kind: Option<SessionKind>,
+) -> Result<Session, String> {
     let sessions = db.list_sessions().map_err(|e| e.to_string())?;
-    let filt: Vec<&Session> = sessions.iter().filter(|s| kind.map(|k| s.kind == k).unwrap_or(true)).collect();
+    let filt: Vec<&Session> = sessions
+        .iter()
+        .filter(|s| kind.map(|k| s.kind == k).unwrap_or(true))
+        .collect();
     if let Ok(id) = selector.parse::<i64>() {
         // 优先精确会话键；若有多个表同 id，优先 c2c/group 非 damaged? 这里按 kind 过滤后取第一个
         let by_id: Vec<&&Session> = filt.iter().filter(|s| s.id.chat_id == id).collect();
-        if by_id.len() == 1 { return Ok((*by_id[0]).clone()); }
-        if by_id.len() > 1 && kind.is_some() { return Ok((*by_id[0]).clone()); }
+        if by_id.len() == 1 {
+            return Ok((*by_id[0]).clone());
+        }
+        if by_id.len() > 1 && kind.is_some() {
+            return Ok((*by_id[0]).clone());
+        }
         // 也可能传入的是 QQ 号/群号
-        let by_qq: Vec<&&Session> = filt.iter().filter(|s| s.id.peer_qq == id || s.id.peer_uid == selector).collect();
-        if by_qq.len() == 1 { return Ok((*by_qq[0]).clone()); }
-        if by_qq.len() > 1 { return Err(format!("选择器 {} 匹配多个会话，请指定 --kind", selector)); }
+        let by_qq: Vec<&&Session> = filt
+            .iter()
+            .filter(|s| s.id.peer_qq == id || s.id.peer_uid == selector)
+            .collect();
+        if by_qq.len() == 1 {
+            return Ok((*by_qq[0]).clone());
+        }
+        if by_qq.len() > 1 {
+            return Err(format!("选择器 {} 匹配多个会话，请指定 --kind", selector));
+        }
     }
     let by_uid: Vec<&&Session> = filt.iter().filter(|s| s.id.peer_uid == selector).collect();
-    if by_uid.len() == 1 { return Ok((*by_uid[0]).clone()); }
+    if by_uid.len() == 1 {
+        return Ok((*by_uid[0]).clone());
+    }
     let by_title: Vec<&&Session> = filt.iter().filter(|s| s.title == selector).collect();
-    if by_title.len() == 1 { return Ok((*by_title[0]).clone()); }
-    if by_title.len() > 1 { return Err(format!("标题 {} 匹配多个会话，请使用会话键数字或 --kind", selector)); }
-    Err(format!("找不到会话 {}（可先运行 list-sessions 查看会话键）", selector))
+    if by_title.len() == 1 {
+        return Ok((*by_title[0]).clone());
+    }
+    if by_title.len() > 1 {
+        return Err(format!(
+            "标题 {} 匹配多个会话，请使用会话键数字或 --kind",
+            selector
+        ));
+    }
+    Err(format!(
+        "找不到会话 {}（可先运行 list-sessions 查看会话键）",
+        selector
+    ))
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
@@ -162,7 +209,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
         return Ok(());
     };
     match cmd.as_str() {
-        "help" | "--help" | "-h" => { println!("{}", usage()); Ok(()) }
+        "help" | "--help" | "-h" => {
+            println!("{}", usage());
+            Ok(())
+        }
         "validate-key" => cmd_validate(&opts),
         "list-sessions" => cmd_list_sessions(&opts, &rest[1..]),
         "dump-session" => cmd_dump_session(&opts, &rest[1..]),
@@ -179,11 +229,20 @@ fn run(args: Vec<String>) -> Result<(), String> {
 fn cmd_validate(opts: &GlobalOpts) -> Result<(), String> {
     let db = open_db(opts)?;
     let stats = db.stats();
-    println!("OK: {} (sqlite_master={} c2c={} group={} dataline={})",
-        opts.db.display(), stats.sqlite_objects, stats.has_c2c, stats.has_group, stats.has_dataline);
+    println!(
+        "OK: {} (sqlite_master={} c2c={} group={} dataline={})",
+        opts.db.display(),
+        stats.sqlite_objects,
+        stats.has_c2c,
+        stats.has_group,
+        stats.has_dataline
+    );
     println!("self_uid={:?} self_uin={:?}", db.self_uid, db.self_uin);
     if let Some(w) = &db.hot_wal {
-        println!("提示: 发现非空 WAL 文件 {}，建议关闭 QQ 或使用副本/快照读取最新数据", w.display());
+        println!(
+            "提示: 发现非空 WAL 文件 {}，建议关闭 QQ 或使用副本/快照读取最新数据",
+            w.display()
+        );
     }
     if !db.aux.warnings.is_empty() {
         println!("aux 警告: {:?}", db.aux.warnings);
@@ -200,25 +259,55 @@ fn cmd_list_sessions(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--json" => json = true,
             "--kind" => kind = Some(parse_kind(&opt_value(args, &mut i, "--kind")?)?),
-            "--limit" => limit = Some(opt_value(args, &mut i, "--limit")?.parse().map_err(|_| "--limit 需要整数".to_string())?),
+            "--limit" => {
+                limit = Some(
+                    opt_value(args, &mut i, "--limit")?
+                        .parse()
+                        .map_err(|_| "--limit 需要整数".to_string())?,
+                )
+            }
             other => return Err(format!("未知参数 {}", other)),
         }
         i += 1;
     }
     let db = open_db(opts)?;
     let mut sessions = db.list_sessions().map_err(|e| e.to_string())?;
-    if let Some(k) = kind { sessions.retain(|s| s.kind == k); }
-    if let Some(n) = limit { sessions.truncate(n); }
+    if let Some(k) = kind {
+        sessions.retain(|s| s.kind == k);
+    }
+    if let Some(n) = limit {
+        sessions.truncate(n);
+    }
     if json {
-        println!("{}", serde_json::to_string_pretty(&sessions).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&sessions).map_err(|e| e.to_string())?
+        );
     } else {
-        println!("{:<10} {:>14} {:>10} {:<19} {:<22} {}", "kind", "chat_id", "count", "last_time", "title", "peer");
+        println!(
+            "{:<10} {:>14} {:>10} {:<19} {:<22} {}",
+            "kind", "chat_id", "count", "last_time", "title", "peer"
+        );
         for s in &sessions {
-            let kind_s = match s.kind { SessionKind::C2c => "c2c", SessionKind::Group => "group", SessionKind::Dataline => "dataline", SessionKind::Unknown => "unknown" };
+            let kind_s = match s.kind {
+                SessionKind::C2c => "c2c",
+                SessionKind::Group => "group",
+                SessionKind::Dataline => "dataline",
+                SessionKind::Unknown => "unknown",
+            };
             let mut title = s.title.clone();
-            if s.damaged { title.push_str(" [部分损坏]"); }
-            println!("{:<10} {:>14} {:>10} {:<19} {:<22} {}",
-                kind_s, s.id.chat_id, s.msg_count, fmt_time(s.last_msg_time), truncate(&title, 30), s.id.peer_uid);
+            if s.damaged {
+                title.push_str(" [部分损坏]");
+            }
+            println!(
+                "{:<10} {:>14} {:>10} {:<19} {:<22} {}",
+                kind_s,
+                s.id.chat_id,
+                s.msg_count,
+                fmt_time(s.last_msg_time),
+                truncate(&title, 30),
+                s.id.peer_uid
+            );
         }
     }
     Ok(())
@@ -238,22 +327,46 @@ fn cmd_dump_session(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--json" => json = true,
             "--resolve-media" => resolve_media = true,
-            "--limit" => limit = opt_value(args, &mut i, "--limit")?.parse().map_err(|_| "--limit 需要整数".to_string())?,
+            "--limit" => {
+                limit = opt_value(args, &mut i, "--limit")?
+                    .parse()
+                    .map_err(|_| "--limit 需要整数".to_string())?
+            }
             "--kind" => kind = Some(parse_kind(&opt_value(args, &mut i, "--kind")?)?),
-            "--around" => around = Some(opt_value(args, &mut i, "--around")?.parse().map_err(|_| "--around 需要 Unix 时间戳".to_string())?),
+            "--around" => {
+                around = Some(
+                    opt_value(args, &mut i, "--around")?
+                        .parse()
+                        .map_err(|_| "--around 需要 Unix 时间戳".to_string())?,
+                )
+            }
             "--before-time" | "--before-seq" | "--before-id" => {
                 let name = args[i].clone();
-                let v: i64 = opt_value(args, &mut i, &name)?.parse().map_err(|_| format!("{} 需要整数", name))?;
+                let v: i64 = opt_value(args, &mut i, &name)?
+                    .parse()
+                    .map_err(|_| format!("{} 需要整数", name))?;
                 let e = before.get_or_insert((0, 0, 0));
-                match name.as_str() { "--before-time" => e.0 = v, "--before-seq" => e.1 = v, _ => e.2 = v }
+                match name.as_str() {
+                    "--before-time" => e.0 = v,
+                    "--before-seq" => e.1 = v,
+                    _ => e.2 = v,
+                }
             }
             "--after-time" | "--after-seq" | "--after-id" => {
                 let name = args[i].clone();
-                let v: i64 = opt_value(args, &mut i, &name)?.parse().map_err(|_| format!("{} 需要整数", name))?;
+                let v: i64 = opt_value(args, &mut i, &name)?
+                    .parse()
+                    .map_err(|_| format!("{} 需要整数", name))?;
                 let e = after.get_or_insert((0, 0, 0));
-                match name.as_str() { "--after-time" => e.0 = v, "--after-seq" => e.1 = v, _ => e.2 = v }
+                match name.as_str() {
+                    "--after-time" => e.0 = v,
+                    "--after-seq" => e.1 = v,
+                    _ => e.2 = v,
+                }
             }
-            other if !other.starts_with('-') && selector.is_none() => selector = Some(other.to_string()),
+            other if !other.starts_with('-') && selector.is_none() => {
+                selector = Some(other.to_string())
+            }
             other => return Err(format!("未知参数 {}", other)),
         }
         i += 1;
@@ -262,12 +375,21 @@ fn cmd_dump_session(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     let db = open_db(opts)?;
     let session = find_session(&db, &selector, kind)?;
     let page = if let Some(ts) = around {
-        db.around_time(&session, ts, limit).map_err(|e| e.to_string())?
+        db.around_time(&session, ts, limit)
+            .map_err(|e| e.to_string())?
     } else if let Some(b) = before {
-        let c = Cursor { time: b.0, seq: b.1, msg_id: b.2 };
+        let c = Cursor {
+            time: b.0,
+            seq: b.1,
+            msg_id: b.2,
+        };
         db.before(&session, &c, limit).map_err(|e| e.to_string())?
     } else if let Some(a) = after {
-        let c = Cursor { time: a.0, seq: a.1, msg_id: a.2 };
+        let c = Cursor {
+            time: a.0,
+            seq: a.1,
+            msg_id: a.2,
+        };
         db.after(&session, &c, limit).map_err(|e| e.to_string())?
     } else {
         db.latest(&session, limit).map_err(|e| e.to_string())?
@@ -275,20 +397,45 @@ fn cmd_dump_session(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut messages = page.messages;
     let media_index = if resolve_media {
         let root = opts.nt_data.clone().unwrap_or_else(|| {
-            opts.db.parent().unwrap_or_else(|| Path::new(".")).join("nt_data")
+            opts.db
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("nt_data")
         });
-        if root.is_dir() { Some(MediaIndex::build(&root)) } else { eprintln!("提示: nt_data 目录不存在: {}", root.display()); None }
-    } else { None };
+        if root.is_dir() {
+            Some(MediaIndex::build(&root))
+        } else {
+            eprintln!("提示: nt_data 目录不存在: {}", root.display());
+            None
+        }
+    } else {
+        None
+    };
     if let Some(idx) = &media_index {
-        for m in messages.iter_mut() { apply_media_index(m, idx); }
+        for m in messages.iter_mut() {
+            apply_media_index(m, idx);
+        }
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&messages).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&messages).map_err(|e| e.to_string())?
+        );
     } else {
-        println!("会话: {} [{:?}] chat_id={} peer={} count={} damaged_session={}",
-            session.title, session.kind, session.id.chat_id, session.id.peer_uid, session.msg_count, session.damaged);
+        println!(
+            "会话: {} [{:?}] chat_id={} peer={} count={} damaged_session={}",
+            session.title,
+            session.kind,
+            session.id.chat_id,
+            session.id.peer_uid,
+            session.msg_count,
+            session.damaged
+        );
         if page.damaged {
-            println!("注意: 本页读取遇到坏页，已跳过 {} 行（damaged=true）", page.skipped);
+            println!(
+                "注意: 本页读取遇到坏页，已跳过 {} 行（damaged=true）",
+                page.skipped
+            );
         }
         for m in &messages {
             print_message(m);
@@ -310,7 +457,14 @@ fn print_message(m: &Message) {
         m.sender_uid.clone()
     };
     let body = format_segments(m);
-    println!("[{}] #{} {} ({}) [seq={}]", fmt_time(m.time), m.msg_id, who, m.sender_uid, m.seq);
+    println!(
+        "[{}] #{} {} ({}) [seq={}]",
+        fmt_time(m.time),
+        m.msg_id,
+        who,
+        m.sender_uid,
+        m.seq
+    );
     println!("    {}", body);
 }
 
@@ -318,50 +472,144 @@ fn format_segments(m: &Message) -> String {
     if m.segments.is_empty() {
         return "[空消息/系统占位]".into();
     }
-    m.segments.iter().map(format_segment).collect::<Vec<_>>().join(" | ")
+    m.segments
+        .iter()
+        .map(format_segment)
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 fn format_segment(seg: &Segment) -> String {
     match seg {
         Segment::Text { text, .. } => text.clone(),
-        Segment::Image { md5, file_name, local_path, .. } => {
-            let mut s = format!("[图片 {}", if file_name.is_empty() { md5 } else { file_name });
-            if let Some(p) = local_path { s.push_str(&format!(" -> {}", p)); }
+        Segment::Image {
+            md5,
+            file_name,
+            local_path,
+            ..
+        } => {
+            let mut s = format!(
+                "[图片 {}",
+                if file_name.is_empty() { md5 } else { file_name }
+            );
+            if let Some(p) = local_path {
+                s.push_str(&format!(" -> {}", p));
+            }
             s.push(']');
             s
         }
-        Segment::File { name, size, md5, local_path, .. } => {
+        Segment::File {
+            name,
+            size,
+            md5,
+            local_path,
+            ..
+        } => {
             let mut s = format!("[文件 {} {} bytes md5={}", name, size, md5);
-            if let Some(p) = local_path { s.push_str(&format!(" -> {}", p)); }
+            if let Some(p) = local_path {
+                s.push_str(&format!(" -> {}", p));
+            }
             s.push(']');
             s
         }
-        Segment::Voice { md5, file_name, local_path, duration_ms } => {
-            let mut s = format!("[语音 {} {} md5={}", file_name, duration_ms.map(|d| format!("{}ms", d)).unwrap_or_default(), md5);
-            if let Some(p) = local_path { s.push_str(&format!(" -> {}", p)); }
+        Segment::Voice {
+            md5,
+            file_name,
+            local_path,
+            duration_ms,
+        } => {
+            let mut s = format!(
+                "[语音 {} {} md5={}",
+                file_name,
+                duration_ms.map(|d| format!("{}ms", d)).unwrap_or_default(),
+                md5
+            );
+            if let Some(p) = local_path {
+                s.push_str(&format!(" -> {}", p));
+            }
             s.push(']');
             s
         }
-        Segment::Video { file_name, md5, width, height, duration, local_path, .. } => {
-            let mut s = format!("[视频 {} {}x{} {}s md5={}", file_name, width, height, duration.unwrap_or(0), md5);
-            if let Some(p) = local_path { s.push_str(&format!(" -> {}", p)); }
+        Segment::Video {
+            file_name,
+            md5,
+            width,
+            height,
+            duration,
+            local_path,
+            ..
+        } => {
+            let mut s = format!(
+                "[视频 {} {}x{} {}s md5={}",
+                file_name,
+                width,
+                height,
+                duration.unwrap_or(0),
+                md5
+            );
+            if let Some(p) = local_path {
+                s.push_str(&format!(" -> {}", p));
+            }
             s.push(']');
             s
         }
-        Segment::Face { id, text } => if text.is_empty() { format!("[QQ表情 {}]", id) } else { format!("[QQ表情 {} {}]", id, text) },
-        Segment::MarketFace { pack_id, resid, name, width, height } => format!("[商城表情 {} pack={} resid={} {}x{}]", name, pack_id, resid, width, height),
-        Segment::Reply { target_msg_id, target_time, summary, sender_name, inner, .. } => {
-            let inner_s = inner.iter().map(format_segment).collect::<Vec<_>>().join(" ");
-            let body = if !summary.is_empty() { summary.clone() } else { inner_s };
-            format!("[引用 #{} {} {}] {}", target_msg_id, fmt_time(*target_time), sender_name, body)
+        Segment::Face { id, text } => {
+            if text.is_empty() {
+                format!("[QQ表情 {}]", id)
+            } else {
+                format!("[QQ表情 {} {}]", id, text)
+            }
+        }
+        Segment::MarketFace {
+            pack_id,
+            resid,
+            name,
+            width,
+            height,
+        } => format!(
+            "[商城表情 {} pack={} resid={} {}x{}]",
+            name, pack_id, resid, width, height
+        ),
+        Segment::Reply {
+            target_msg_id,
+            target_time,
+            summary,
+            sender_name,
+            inner,
+            ..
+        } => {
+            let inner_s = inner
+                .iter()
+                .map(format_segment)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let body = if !summary.is_empty() {
+                summary.clone()
+            } else {
+                inner_s
+            };
+            format!(
+                "[引用 #{} {} {}] {}",
+                target_msg_id,
+                fmt_time(*target_time),
+                sender_name,
+                body
+            )
         }
         Segment::GrayTip { text } => format!("[灰条] {}", text),
         Segment::Forward { json } => format!("[转发/卡片] {}", truncate(json, 120)),
         Segment::RichText { text } => text.clone(),
         Segment::Ark { xml, name } => format!("[Ark 卡片 {}] {}", name, summarize_xml(xml)),
         Segment::RedBag { summary } => format!("[红包] {}", summary),
-        Segment::Call { call_type, duration, summary } => format!("[通话 type={} {}s] {}", call_type, duration, summary),
-        Segment::Unknown { content_type, raw_len } => format!("[未知段 type={} {} bytes]", content_type, raw_len),
+        Segment::Call {
+            call_type,
+            duration,
+            summary,
+        } => format!("[通话 type={} {}s] {}", call_type, duration, summary),
+        Segment::Unknown {
+            content_type,
+            raw_len,
+        } => format!("[未知段 type={} {} bytes]", content_type, raw_len),
         Segment::Corrupted { msg_id } => format!("[消息内容损坏 #{}]", msg_id),
     }
 }
@@ -369,7 +617,9 @@ fn format_segment(seg: &Segment) -> String {
 fn summarize_xml(xml: &str) -> String {
     if let Some(pos) = xml.find("brief=\"") {
         let rest = &xml[pos + 7..];
-        if let Some(end) = rest.find('"') { return rest[..end].to_string(); }
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
     }
     truncate(xml, 100)
 }
@@ -387,14 +637,40 @@ fn cmd_search(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--json" => json = true,
             "--resolve-media" => resolve_media = true,
-            "--limit" => limit = opt_value(args, &mut i, "--limit")?.parse().map_err(|_| "--limit 需要整数".to_string())?,
+            "--limit" => {
+                limit = opt_value(args, &mut i, "--limit")?
+                    .parse()
+                    .map_err(|_| "--limit 需要整数".to_string())?
+            }
             "--kind" => kind = Some(parse_kind(&opt_value(args, &mut i, "--kind")?)?),
             "--sender-uid" => filter.sender_uid = Some(opt_value(args, &mut i, "--sender-uid")?),
-            "--sender-qq" => filter.sender_qq = Some(opt_value(args, &mut i, "--sender-qq")?.parse().map_err(|_| "--sender-qq 需要整数".to_string())?),
-            "--min-time" => filter.min_time = Some(opt_value(args, &mut i, "--min-time")?.parse().map_err(|_| "--min-time 需要整数".to_string())?),
-            "--max-time" => filter.max_time = Some(opt_value(args, &mut i, "--max-time")?.parse().map_err(|_| "--max-time 需要整数".to_string())?),
-            other if !other.starts_with('-') && selector.is_none() => selector = Some(other.to_string()),
-            other if !other.starts_with('-') && keyword.is_none() => keyword = Some(other.to_string()),
+            "--sender-qq" => {
+                filter.sender_qq = Some(
+                    opt_value(args, &mut i, "--sender-qq")?
+                        .parse()
+                        .map_err(|_| "--sender-qq 需要整数".to_string())?,
+                )
+            }
+            "--min-time" => {
+                filter.min_time = Some(
+                    opt_value(args, &mut i, "--min-time")?
+                        .parse()
+                        .map_err(|_| "--min-time 需要整数".to_string())?,
+                )
+            }
+            "--max-time" => {
+                filter.max_time = Some(
+                    opt_value(args, &mut i, "--max-time")?
+                        .parse()
+                        .map_err(|_| "--max-time 需要整数".to_string())?,
+                )
+            }
+            other if !other.starts_with('-') && selector.is_none() => {
+                selector = Some(other.to_string())
+            }
+            other if !other.starts_with('-') && keyword.is_none() => {
+                keyword = Some(other.to_string())
+            }
             other => return Err(format!("未知参数 {}", other)),
         }
         i += 1;
@@ -403,19 +679,33 @@ fn cmd_search(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     filter.keyword = keyword;
     let db = open_db(opts)?;
     let session = find_session(&db, &selector, kind)?;
-    let mut hits = db.search_session(&session, &filter, limit).map_err(|e| e.to_string())?;
+    let mut hits = db
+        .search_session(&session, &filter, limit)
+        .map_err(|e| e.to_string())?;
     if resolve_media {
-        let root = opts.nt_data.clone().unwrap_or_else(|| opts.db.parent().unwrap_or_else(|| Path::new(".")).join("nt_data"));
+        let root = opts.nt_data.clone().unwrap_or_else(|| {
+            opts.db
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("nt_data")
+        });
         if root.is_dir() {
             let idx = MediaIndex::build(&root);
-            for m in hits.iter_mut() { apply_media_index(m, &idx); }
+            for m in hits.iter_mut() {
+                apply_media_index(m, &idx);
+            }
         }
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
+        );
     } else {
         println!("在会话 {} 中命中 {} 条:", session.title, hits.len());
-        for m in &hits { print_message(m); }
+        for m in &hits {
+            print_message(m);
+        }
     }
     Ok(())
 }
@@ -427,7 +717,13 @@ fn cmd_stats(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
-            "--segment-sample" => segment_sample = Some(opt_value(args, &mut i, "--segment-sample")?.parse().map_err(|_| "--segment-sample 需要整数".to_string())?),
+            "--segment-sample" => {
+                segment_sample = Some(
+                    opt_value(args, &mut i, "--segment-sample")?
+                        .parse()
+                        .map_err(|_| "--segment-sample 需要整数".to_string())?,
+                )
+            }
             other => return Err(format!("未知参数 {}", other)),
         }
         i += 1;
@@ -440,23 +736,49 @@ fn cmd_stats(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
             let counts = segment_type_counts(&db, "c2c_msg_table", Some(n)).unwrap_or_default();
             v["c2c_segment_sample"] = serde_json::to_value(counts).unwrap_or_default();
         }
-        println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+        );
     } else {
         println!("数据库: {}", stats.path);
         println!("sqlite_master 对象数: {}", stats.sqlite_objects);
-        println!("表: c2c={} group={} dataline={}", stats.has_c2c, stats.has_group, stats.has_dataline);
-        println!("消息数: c2c={:?} group={:?} dataline={:?}", stats.c2c_count, stats.group_count, stats.dataline_count);
-        println!("时间范围: c2c={:?}..{:?} group={:?}..{:?}",
-            stats.c2c_time_min.map(fmt_time), stats.c2c_time_max.map(fmt_time),
-            stats.group_time_min.map(fmt_time), stats.group_time_max.map(fmt_time));
-        println!("会话数: c2c={} group={} dataline={} damaged={}",
-            stats.sessions_c2c, stats.sessions_group, stats.sessions_dataline, stats.damaged_sessions);
-        println!("self_uid={:?} self_uin={:?}", stats.self_uid, stats.self_uin);
-        println!("aux: profiles={} groups={} members={} warnings={:?}",
-            stats.aux_profiles, stats.aux_groups, stats.aux_members, stats.aux_warnings);
-        if let Some(w) = &stats.hot_wal { println!("hot_wal: {}", w); }
+        println!(
+            "表: c2c={} group={} dataline={}",
+            stats.has_c2c, stats.has_group, stats.has_dataline
+        );
+        println!(
+            "消息数: c2c={:?} group={:?} dataline={:?}",
+            stats.c2c_count, stats.group_count, stats.dataline_count
+        );
+        println!(
+            "时间范围: c2c={:?}..{:?} group={:?}..{:?}",
+            stats.c2c_time_min.map(fmt_time),
+            stats.c2c_time_max.map(fmt_time),
+            stats.group_time_min.map(fmt_time),
+            stats.group_time_max.map(fmt_time)
+        );
+        println!(
+            "会话数: c2c={} group={} dataline={} damaged={}",
+            stats.sessions_c2c,
+            stats.sessions_group,
+            stats.sessions_dataline,
+            stats.damaged_sessions
+        );
+        println!(
+            "self_uid={:?} self_uin={:?}",
+            stats.self_uid, stats.self_uin
+        );
+        println!(
+            "aux: profiles={} groups={} members={} warnings={:?}",
+            stats.aux_profiles, stats.aux_groups, stats.aux_members, stats.aux_warnings
+        );
+        if let Some(w) = &stats.hot_wal {
+            println!("hot_wal: {}", w);
+        }
         if let Some(n) = segment_sample {
-            let counts = segment_type_counts(&db, "c2c_msg_table", Some(n)).map_err(|e| e.to_string())?;
+            let counts =
+                segment_type_counts(&db, "c2c_msg_table", Some(n)).map_err(|e| e.to_string())?;
             let mut v: Vec<_> = counts.into_iter().collect();
             v.sort_by_key(|x| x.0);
             println!("c2c 前 {} 行 45002 分布: {:?}", n, v);
@@ -466,7 +788,9 @@ fn cmd_stats(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_segment_types(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
-    let Some(table_arg) = args.first() else { return Err("segment-types 需要 <c2c|group|dataline>".into()); };
+    let Some(table_arg) = args.first() else {
+        return Err("segment-types 需要 <c2c|group|dataline>".into());
+    };
     let table = match table_arg.as_str() {
         "c2c" => "c2c_msg_table",
         "group" => "group_msg_table",
@@ -478,7 +802,13 @@ fn cmd_segment_types(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--limit" => limit = Some(opt_value(args, &mut i, "--limit")?.parse().map_err(|_| "--limit 需要整数".to_string())?),
+            "--limit" => {
+                limit = Some(
+                    opt_value(args, &mut i, "--limit")?
+                        .parse()
+                        .map_err(|_| "--limit 需要整数".to_string())?,
+                )
+            }
             "--json" => json = true,
             other => return Err(format!("未知参数 {}", other)),
         }
@@ -489,10 +819,15 @@ fn cmd_segment_types(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     let mut v: Vec<_> = counts.into_iter().collect();
     v.sort_by_key(|x| x.0);
     if json {
-        println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+        );
     } else {
         println!("{} 45002 元素分布:", table);
-        for (ct, n) in v { println!("  {:>3}  {:>10}  {}", ct, n, segment_type_name(ct)); }
+        for (ct, n) in v {
+            println!("  {:>3}  {:>10}  {}", ct, n, segment_type_name(ct));
+        }
     }
     Ok(())
 }
@@ -508,27 +843,43 @@ fn cmd_export_html(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--kind" => kind = Some(parse_kind(&opt_value(args, &mut i, "--kind")?)?),
-            "--limit" => limit = opt_value(args, &mut i, "--limit")?.parse().map_err(|_| "--limit 需要整数".to_string())?,
+            "--limit" => {
+                limit = opt_value(args, &mut i, "--limit")?
+                    .parse()
+                    .map_err(|_| "--limit 需要整数".to_string())?
+            }
             "--mhtml" => mhtml = true,
             "--resolve-media" => resolve_media = true,
             "--no-media" => resolve_media = false,
-            other if !other.starts_with('-') && selector.is_none() => selector = Some(other.to_string()),
-            other if !other.starts_with('-') && out_path.is_none() => out_path = Some(other.to_string()),
+            other if !other.starts_with('-') && selector.is_none() => {
+                selector = Some(other.to_string())
+            }
+            other if !other.starts_with('-') && out_path.is_none() => {
+                out_path = Some(other.to_string())
+            }
             other => return Err(format!("未知参数 {}", other)),
         }
         i += 1;
     }
     let selector = selector.ok_or_else(|| "export-html 需要 <session> 参数".to_string())?;
-    let out_path = out_path.ok_or_else(|| "export-html 需要 <out.html|out.mhtml> 参数".to_string())?;
+    let out_path =
+        out_path.ok_or_else(|| "export-html 需要 <out.html|out.mhtml> 参数".to_string())?;
     let db = open_db(opts)?;
     let session = find_session(&db, &selector, kind)?;
     let page = db.latest(&session, limit).map_err(|e| e.to_string())?;
     let mut messages = page.messages;
     if resolve_media {
-        let root = opts.nt_data.clone().unwrap_or_else(|| opts.db.parent().unwrap_or_else(|| Path::new(".")).join("nt_data"));
+        let root = opts.nt_data.clone().unwrap_or_else(|| {
+            opts.db
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("nt_data")
+        });
         if root.is_dir() {
             let idx = MediaIndex::build(&root);
-            for m in messages.iter_mut() { apply_media_index(m, &idx); }
+            for m in messages.iter_mut() {
+                apply_media_index(m, &idx);
+            }
         }
     }
     let path = Path::new(&out_path);
@@ -537,20 +888,41 @@ fn cmd_export_html(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     } else {
         qq_core::export::export_html_file(path, &session, &messages).map_err(|e| e.to_string())?;
     }
-    println!("已导出 {} 条消息到 {}（{}）", messages.len(), path.display(), if mhtml { "MHTML" } else { "HTML" });
+    println!(
+        "已导出 {} 条消息到 {}（{}）",
+        messages.len(),
+        path.display(),
+        if mhtml { "MHTML" } else { "HTML" }
+    );
     Ok(())
 }
 
 fn segment_type_name(ct: i32) -> &'static str {
     match ct {
-        1 => "文本", 2 => "图片", 3 => "文件", 4 => "语音", 5 => "视频", 6 => "QQ表情",
-        7 => "引用", 8 => "戳一戳/灰条", 9 => "红包", 10 => "合并转发", 11 => "商城表情",
-        14 => "富文本/卡片", 16 => "XML/Ark", 21 => "通话记录", _ => "未知",
+        1 => "文本",
+        2 => "图片",
+        3 => "文件",
+        4 => "语音",
+        5 => "视频",
+        6 => "QQ表情",
+        7 => "引用",
+        8 => "戳一戳/灰条",
+        9 => "红包",
+        10 => "合并转发",
+        11 => "商城表情",
+        14 => "富文本/卡片",
+        16 => "XML/Ark",
+        21 => "通话记录",
+        _ => "未知",
     }
 }
 
 fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        s.chars().take(n).collect::<String>() + "…"
+    }
 }
 
 /// Unix 秒 → UTC+8 的 YYYY-MM-DD HH:MM:SS
@@ -582,9 +954,11 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[allow(dead_code)]
 fn now_unix() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
-
 
 fn table_name_for_kind(kind: SessionKind) -> &'static str {
     match kind {
@@ -605,33 +979,65 @@ fn cmd_build_search_cache(opts: &GlobalOpts, args: &[String]) -> Result<(), Stri
         match args[i].as_str() {
             "--clear" => clear = true,
             "--json" => json = true,
-            "--max-sessions" => options.max_sessions = Some(opt_value(args, &mut i, "--max-sessions")?.parse().map_err(|_| "--max-sessions 需要整数".to_string())?),
-            "--max-messages" => options.max_messages = Some(opt_value(args, &mut i, "--max-messages")?.parse().map_err(|_| "--max-messages 需要整数".to_string())?),
+            "--max-sessions" => {
+                options.max_sessions = Some(
+                    opt_value(args, &mut i, "--max-sessions")?
+                        .parse()
+                        .map_err(|_| "--max-sessions 需要整数".to_string())?,
+                )
+            }
+            "--max-messages" => {
+                options.max_messages = Some(
+                    opt_value(args, &mut i, "--max-messages")?
+                        .parse()
+                        .map_err(|_| "--max-messages 需要整数".to_string())?,
+                )
+            }
             "--page-size" => {
-                let n: usize = opt_value(args, &mut i, "--page-size")?.parse().map_err(|_| "--page-size 需要整数".to_string())?;
-                if n == 0 { return Err("--page-size 必须大于 0".into()); }
+                let n: usize = opt_value(args, &mut i, "--page-size")?
+                    .parse()
+                    .map_err(|_| "--page-size 需要整数".to_string())?;
+                if n == 0 {
+                    return Err("--page-size 必须大于 0".into());
+                }
                 options.page_size = n;
             }
-            other if !other.starts_with('-') && cache_path.is_none() => cache_path = Some(PathBuf::from(other)),
+            other if !other.starts_with('-') && cache_path.is_none() => {
+                cache_path = Some(PathBuf::from(other))
+            }
             other => return Err(format!("未知参数 {}", other)),
         }
         i += 1;
     }
-    let cache_path = cache_path.ok_or_else(|| "build-search-cache 需要 <cache.db> 参数".to_string())?;
+    let cache_path =
+        cache_path.ok_or_else(|| "build-search-cache 需要 <cache.db> 参数".to_string())?;
     let db = open_db(opts)?;
     let mut cache = SearchCache::open(&cache_path).map_err(|e| e.to_string())?;
-    if clear { cache.clear().map_err(|e| e.to_string())?; }
+    if clear {
+        cache.clear().map_err(|e| e.to_string())?;
+    }
     let stats = cache.sync_db(&db, &options).map_err(|e| e.to_string())?;
     let cache_stats = cache.stats().map_err(|e| e.to_string())?;
     if json {
         let out = serde_json::json!({ "build": stats, "cache": cache_stats });
-        println!("{}", serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+        );
     } else {
         println!("搜索缓存: {}", cache_path.display());
-        println!("本次新增 {} 条；已处理 {}/{} 个会话；truncated={} damaged_sessions={}",
-            stats.messages_added, stats.sessions_processed, stats.sessions_total, stats.truncated, stats.damaged_sessions);
-        println!("缓存总计: {} 条消息，{} 个会话（未完成 {}）",
-            cache_stats.messages, cache_stats.sessions, cache_stats.incomplete_sessions);
+        println!(
+            "本次新增 {} 条；已处理 {}/{} 个会话；truncated={} damaged_sessions={}",
+            stats.messages_added,
+            stats.sessions_processed,
+            stats.sessions_total,
+            stats.truncated,
+            stats.damaged_sessions
+        );
+        println!(
+            "缓存总计: {} 条消息，{} 个会话（未完成 {}）",
+            cache_stats.messages, cache_stats.sessions, cache_stats.incomplete_sessions
+        );
     }
     Ok(())
 }
@@ -646,18 +1052,50 @@ fn cmd_search_cache(args: &[String]) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
-            "--limit" => limit = opt_value(args, &mut i, "--limit")?.parse().map_err(|_| "--limit 需要整数".to_string())?,
+            "--limit" => {
+                limit = opt_value(args, &mut i, "--limit")?
+                    .parse()
+                    .map_err(|_| "--limit 需要整数".to_string())?
+            }
             "--table" => {
                 let k = parse_kind(&opt_value(args, &mut i, "--table")?)?;
                 filter.table_name = Some(table_name_for_kind(k).into());
             }
-            "--chat-id" => filter.chat_id = Some(opt_value(args, &mut i, "--chat-id")?.parse().map_err(|_| "--chat-id 需要整数".to_string())?),
+            "--chat-id" => {
+                filter.chat_id = Some(
+                    opt_value(args, &mut i, "--chat-id")?
+                        .parse()
+                        .map_err(|_| "--chat-id 需要整数".to_string())?,
+                )
+            }
             "--sender-uid" => filter.sender_uid = Some(opt_value(args, &mut i, "--sender-uid")?),
-            "--sender-qq" => filter.sender_qq = Some(opt_value(args, &mut i, "--sender-qq")?.parse().map_err(|_| "--sender-qq 需要整数".to_string())?),
-            "--min-time" => filter.min_time = Some(opt_value(args, &mut i, "--min-time")?.parse().map_err(|_| "--min-time 需要整数".to_string())?),
-            "--max-time" => filter.max_time = Some(opt_value(args, &mut i, "--max-time")?.parse().map_err(|_| "--max-time 需要整数".to_string())?),
-            other if !other.starts_with('-') && cache_path.is_none() => cache_path = Some(PathBuf::from(other)),
-            other if !other.starts_with('-') && keyword.is_none() => keyword = Some(other.to_string()),
+            "--sender-qq" => {
+                filter.sender_qq = Some(
+                    opt_value(args, &mut i, "--sender-qq")?
+                        .parse()
+                        .map_err(|_| "--sender-qq 需要整数".to_string())?,
+                )
+            }
+            "--min-time" => {
+                filter.min_time = Some(
+                    opt_value(args, &mut i, "--min-time")?
+                        .parse()
+                        .map_err(|_| "--min-time 需要整数".to_string())?,
+                )
+            }
+            "--max-time" => {
+                filter.max_time = Some(
+                    opt_value(args, &mut i, "--max-time")?
+                        .parse()
+                        .map_err(|_| "--max-time 需要整数".to_string())?,
+                )
+            }
+            other if !other.starts_with('-') && cache_path.is_none() => {
+                cache_path = Some(PathBuf::from(other))
+            }
+            other if !other.starts_with('-') && keyword.is_none() => {
+                keyword = Some(other.to_string())
+            }
             other => return Err(format!("未知参数 {}", other)),
         }
         i += 1;
@@ -665,9 +1103,14 @@ fn cmd_search_cache(args: &[String]) -> Result<(), String> {
     let cache_path = cache_path.ok_or_else(|| "search-cache 需要 <cache.db> 参数".to_string())?;
     let keyword = keyword.ok_or_else(|| "search-cache 需要 <keyword> 参数".to_string())?;
     let cache = SearchCache::open(&cache_path).map_err(|e| e.to_string())?;
-    let hits = cache.search(&keyword, &filter, limit).map_err(|e| e.to_string())?;
+    let hits = cache
+        .search(&keyword, &filter, limit)
+        .map_err(|e| e.to_string())?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
+        );
     } else {
         println!("命中 {} 条:", hits.len());
         for m in &hits {
@@ -682,7 +1125,15 @@ fn cmd_search_cache(args: &[String]) -> Result<(), String> {
             } else {
                 m.sender_uid.clone()
             };
-            println!("[{}] #{} [{} chat={}] {}: {}", fmt_time(m.time), m.msg_id, m.table_name, m.chat_id, who, truncate(&m.text, 200));
+            println!(
+                "[{}] #{} [{} chat={}] {}: {}",
+                fmt_time(m.time),
+                m.msg_id,
+                m.table_name,
+                m.chat_id,
+                who,
+                truncate(&m.text, 200)
+            );
         }
     }
     Ok(())

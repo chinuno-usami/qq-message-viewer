@@ -31,17 +31,26 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
       - name: Test workspace (state/core/cli)
         run: cargo test --workspace --locked
 
+      - name: Build CLI (release)
+        run: cargo build --release --locked -p qq-cli
+
       - name: Build GPUI viewer (release)
         run: cargo build --release --locked -p qq-ui --features gpui
+
+      - name: Package Linux portable
+        run: bash scripts/package-linux.sh
 
       - name: Upload Linux viewer artifact
         uses: actions/upload-artifact@v4
         with:
           name: qq-viewer-linux-x64
-          path: target/release/qq-viewer
+          path: dist/qq-viewer-linux-x64.tar.gz
           if-no-files-found: error
 
   windows:
@@ -67,11 +76,12 @@ jobs:
       - name: Build GPUI viewer
         run: cargo build --release --locked -p qq-ui --features gpui
 
+      - name: Package Windows portable
+        run: pwsh scripts/package-windows.ps1
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: qq-viewer-windows-x64
-          path: |
-            target/release/qq-viewer.exe
-            target/release/qq-cli.exe
+          path: dist/qq-viewer-windows-x64.zip
           if-no-files-found: error

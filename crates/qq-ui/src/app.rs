@@ -10,14 +10,15 @@ use std::rc::Rc;
 use chrono::{Local, TimeZone};
 use gpui::prelude::{FluentBuilder as _, *};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, ExternalPaths, FontWeight, IntoElement,
-    ObjectFit, Pixels, Render, ScrollStrategy, Size, Subscription, Window, WindowBounds,
-    WindowOptions, div, img, px, rgb, size, uniform_list,
+    div, img, px, rgb, size, uniform_list, AnyElement, App, Bounds, ClickEvent, Context, Entity,
+    ExternalPaths, FontWeight, IntoElement, ObjectFit, Pixels, Render, ScrollStrategy, Size,
+    Subscription, Window, WindowBounds, WindowOptions,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{
-    Disableable as _, Root, Sizable as _, VirtualListScrollHandle, v_virtual_list,
+    v_virtual_list, Disableable as _, Root, Sizable as _, VirtualListScrollHandle,
 };
 use qq_core::error::{CoreError, CoreResult};
 use qq_core::key_provider::Passphrase;
@@ -25,9 +26,8 @@ use qq_core::media::MediaIndex;
 use qq_core::model::{message_plain_text, segment_preview, Message, Segment, SessionKind};
 use qq_core::nt_db::{NtDatabase, SearchFilter};
 use qq_core::nt_sqlcipher::is_plain_sqlite;
-use qq_core::search_cache::{
-    CacheBuildOptions, CacheSearchFilter, CacheBuildStats, SearchCache,
-};
+use qq_core::search_cache::{CacheBuildOptions, CacheBuildStats, CacheSearchFilter, SearchCache};
+use qq_core::{key_store, memory_key};
 
 use crate::state::UiState;
 use crate::theme;
@@ -248,7 +248,12 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
         let part = match seg {
             Segment::Text { text, .. } => estimated_text_height(text, 32, 19.0),
             Segment::RichText { text } => estimated_text_height(text, 32, 19.0),
-            Segment::Image { local_path, width, height, .. } => {
+            Segment::Image {
+                local_path,
+                width,
+                height,
+                ..
+            } => {
                 let exists = show_media
                     && local_path
                         .as_deref()
@@ -263,7 +268,11 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
             }
             Segment::Reply { summary, inner, .. } => {
                 let text = if summary.is_empty() {
-                    inner.iter().map(segment_preview).collect::<Vec<_>>().join(" ")
+                    inner
+                        .iter()
+                        .map(segment_preview)
+                        .collect::<Vec<_>>()
+                        .join(" ")
                 } else {
                     summary.clone()
                 };
@@ -303,6 +312,10 @@ pub struct ViewerApp {
     show_key_dialog: bool,
     key_dialog_error: Option<String>,
     confirm_key_requested: bool,
+    remember_key: bool,
+    extracting_key: bool,
+    save_key_on_success: bool,
+    pending_notice: Option<String>,
     loading_text: Option<String>,
     cache_syncing: bool,
     cache_path: Option<PathBuf>,
@@ -315,18 +328,13 @@ impl ViewerApp {
     fn new(window: &mut Window, cx: &mut Context<Self>, startup: StartupArgs) -> Self {
         window.set_window_title("QQ 聊天记录查看器");
 
-        let session_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("筛选会话（标题 / QQ / UID）")
-        });
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入关键词…")
-        });
-        let sender_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("发送者 UID / QQ（可选）")
-        });
-        let jump_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("时间：YYYY-MM-DD HH:MM 或 Unix 秒")
-        });
+        let session_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选会话（标题 / QQ / UID）"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入关键词…"));
+        let sender_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("发送者 UID / QQ（可选）"));
+        let jump_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("时间：YYYY-MM-DD HH:MM 或 Unix 秒"));
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("32 位十六进制密钥或文本密钥")
@@ -388,6 +396,10 @@ impl ViewerApp {
             show_key_dialog: false,
             key_dialog_error: None,
             confirm_key_requested: false,
+            remember_key: false,
+            extracting_key: false,
+            save_key_on_success: false,
+            pending_notice: None,
             loading_text: None,
             cache_syncing: false,
             cache_path: None,
@@ -462,6 +474,26 @@ impl ViewerApp {
             }
         }
 
+        if key_string.is_none() {
+            match key_store::load_saved_key() {
+                Ok(Some(saved)) => {
+                    self.start_open(path, Some(saved), nt_data, cx);
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.open_key_dialog(
+                        path,
+                        nt_data,
+                        Some(format!("读取已保存密钥失败: {e}")),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+
         if let Some(text) = key_string {
             match Passphrase::from_input(&text) {
                 Ok(key) => self.start_open(path, Some(key), nt_data, cx),
@@ -487,7 +519,9 @@ impl ViewerApp {
         self.pending_key_nt_data = nt_data;
         self.key_dialog_error = error;
         self.show_key_dialog = true;
-        self.key_input.update(cx, |state, cx| state.focus(window, cx));
+        self.extracting_key = false;
+        self.key_input
+            .update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
 
@@ -540,8 +574,22 @@ impl ViewerApp {
                                 .unwrap_or_default(),
                             view.state.all_sessions.len()
                         );
+                        if view.save_key_on_success {
+                            view.save_key_on_success = false;
+                            if let Some(key) = view.passphrase.as_ref() {
+                                if let Err(e) = key_store::save_key(key) {
+                                    view.pending_notice = Some(format!("保存密钥失败: {e}"));
+                                }
+                            }
+                        }
+                        if let Some(notice) = view.pending_notice.take() {
+                            view.state.status.push_str(" · ");
+                            view.state.status.push_str(&notice);
+                        }
                     }
                     Err(e) => {
+                        view.save_key_on_success = false;
+                        view.pending_notice = None;
                         let is_key_error =
                             matches!(e, CoreError::MissingKey { .. } | CoreError::WrongKey(_));
                         view.state.error = Some(e.to_string());
@@ -581,13 +629,17 @@ impl ViewerApp {
                 return;
             }
         };
-        // 清空输入框中的明文（Passphrase 负责内存清零）
-        self.key_input
-            .update(cx, |state, cx| state.set_value("", window, cx));
         let Some(path) = self.pending_key_path.clone() else {
             self.key_dialog_error = Some("没有待打开的数据库".into());
             return;
         };
+        // 清空输入框中的明文（Passphrase 负责内存清零）
+        self.key_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.save_key_on_success = self.remember_key && key_store::is_supported();
+        if key_store::is_supported() && !self.remember_key {
+            let _ = key_store::clear_saved_key();
+        }
         let nt_data = self.pending_key_nt_data.clone();
         self.start_open(path, Some(key), nt_data, cx);
     }
@@ -671,7 +723,8 @@ impl ViewerApp {
                     let text = text.trim().to_string();
                     self.key_input
                         .update(cx, |state, cx| state.set_value(text, window, cx));
-                    self.key_input.update(cx, |state, cx| state.focus(window, cx));
+                    self.key_input
+                        .update(cx, |state, cx| state.focus(window, cx));
                     self.key_dialog_error = None;
                 }
                 Err(e) => {
@@ -684,13 +737,59 @@ impl ViewerApp {
 
     fn on_key_cancel(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.show_key_dialog = false;
+        self.extracting_key = false;
         self.key_dialog_error = None;
+        self.save_key_on_success = false;
         self.state.status = "已取消打开".into();
         cx.notify();
     }
 
     fn on_key_confirm(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_key(window, cx);
+        cx.notify();
+    }
+
+    fn on_extract_key(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.extracting_key {
+            return;
+        }
+        let Some(path) = self.pending_key_path.clone() else {
+            self.key_dialog_error = Some("没有待打开的数据库".into());
+            cx.notify();
+            return;
+        };
+        self.extracting_key = true;
+        self.key_dialog_error = None;
+        self.state.status = "正在只读扫描 QQ 进程内存…".into();
+        let task =
+            cx.background_spawn(async move { memory_key::extract_key_from_qq_process(&path) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.extracting_key = false;
+                if !view.show_key_dialog {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(key) => {
+                        let Some(path) = view.pending_key_path.clone() else {
+                            view.key_dialog_error = Some("没有待打开的数据库".into());
+                            cx.notify();
+                            return;
+                        };
+                        let nt_data = view.pending_key_nt_data.clone();
+                        view.save_key_on_success = view.remember_key && key_store::is_supported();
+                        view.start_open(path, Some(key), nt_data, cx);
+                    }
+                    Err(e) => {
+                        view.key_dialog_error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -724,7 +823,11 @@ impl ViewerApp {
         self.state.clear_search();
         self.state.clear_cache_results();
         let filter = SearchFilter {
-            keyword: if keyword.is_empty() { None } else { Some(keyword) },
+            keyword: if keyword.is_empty() {
+                None
+            } else {
+                Some(keyword)
+            },
             sender_uid,
             sender_qq,
             min_time: None,
@@ -820,8 +923,7 @@ impl ViewerApp {
         self.state.error = None;
         match self.state.jump_to_time(ts) {
             Ok(()) => {
-                self.message_scroll
-                    .scroll_to_item(0, ScrollStrategy::Top);
+                self.message_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 self.show_search_results = false;
             }
             Err(e) => {
@@ -947,7 +1049,9 @@ impl ViewerApp {
         let ext = if mhtml { "mhtml" } else { "html" };
         let default_name = format!(
             "{}_{}.{}",
-            session.title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_"),
+            session
+                .title
+                .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_"),
             session.id.chat_id,
             ext
         );
@@ -1047,7 +1151,11 @@ impl ViewerApp {
         let db_label = self
             .current_db_path
             .as_ref()
-            .map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string()))
+            .map(|p| {
+                p.file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.display().to_string())
+            })
             .unwrap_or_else(|| "未打开数据库".into());
         let media_label = self
             .current_nt_data
@@ -1108,13 +1216,21 @@ impl ViewerApp {
             .child(
                 Button::new("toggle-media")
                     .small()
-                    .label(if self.state.show_media { "隐藏媒体" } else { "显示媒体" })
+                    .label(if self.state.show_media {
+                        "隐藏媒体"
+                    } else {
+                        "显示媒体"
+                    })
                     .on_click(cx.listener(Self::on_toggle_media)),
             )
             .child(
                 Button::new("sync-cache")
                     .small()
-                    .label(if self.cache_syncing { "同步中…" } else { "同步缓存" })
+                    .label(if self.cache_syncing {
+                        "同步中…"
+                    } else {
+                        "同步缓存"
+                    })
                     .disabled(self.cache_syncing || self.current_db_path.is_none())
                     .on_click(cx.listener(Self::on_sync_cache)),
             )
@@ -1142,11 +1258,13 @@ impl ViewerApp {
                     .child(text),
             );
         } else {
-            let status_text = self
-                .state
-                .error
-                .clone()
-                .or_else(|| if self.state.status.is_empty() { None } else { Some(self.state.status.clone()) });
+            let status_text = self.state.error.clone().or_else(|| {
+                if self.state.status.is_empty() {
+                    None
+                } else {
+                    Some(self.state.status.clone())
+                }
+            });
             if let Some(text) = status_text {
                 let color = if self.state.error.is_some() {
                     theme::DANGER
@@ -1181,12 +1299,10 @@ impl ViewerApp {
             let mut b = Button::new(id).small().label(label);
             b = if active { b.primary() } else { b.ghost() };
             let value_for_click = value;
-            header = header.child(
-                b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.state.set_kind_filter(value_for_click);
-                    cx.notify();
-                })),
-            );
+            header = header.child(b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.state.set_kind_filter(value_for_click);
+                cx.notify();
+            })));
         }
 
         let filter_input = Input::new(&self.session_filter_input).small();
@@ -1221,7 +1337,11 @@ impl ViewerApp {
                         "{} · {} 条{}",
                         kind_label(session.kind),
                         session.msg_count,
-                        if session.damaged { " · 有损坏页" } else { "" }
+                        if session.damaged {
+                            " · 有损坏页"
+                        } else {
+                            ""
+                        }
                     );
                     let row = div()
                         .id(("session-row", ix))
@@ -1324,7 +1444,8 @@ impl ViewerApp {
                     .child(header)
                     .child(filter_input),
             )
-            .child(div().flex_1().min_h(px(0.))).child(list)
+            .child(div().flex_1().min_h(px(0.)))
+            .child(list)
             .into_any_element()
     }
 
@@ -1427,12 +1548,7 @@ impl ViewerApp {
                             .text_color(rgb(theme::ACCENT))
                             .child(who),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::SUBTLE))
-                            .child(time),
-                    ),
+                    .child(div().text_xs().text_color(rgb(theme::SUBTLE)).child(time)),
             );
         }
 
@@ -1539,7 +1655,11 @@ impl ViewerApp {
                     .text_color(rgb(theme::MUTED))
                     .child(format!(
                         "[图片] {} · {}x{} · md5={}",
-                        if file_name.is_empty() { "(未命名)" } else { file_name.as_str() },
+                        if file_name.is_empty() {
+                            "(未命名)"
+                        } else {
+                            file_name.as_str()
+                        },
                         width,
                         height,
                         md5
@@ -1624,14 +1744,20 @@ impl ViewerApp {
                     div()
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
-                        .child(format!("[文件] {}", if name.is_empty() { "(未命名)" } else { name.as_str() })),
+                        .child(format!(
+                            "[文件] {}",
+                            if name.is_empty() {
+                                "(未命名)"
+                            } else {
+                                name.as_str()
+                            }
+                        )),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::MUTED))
-                        .child(format!("{} · md5={}", human_size(*size), md5)),
-                )
+                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
+                    "{} · md5={}",
+                    human_size(*size),
+                    md5
+                )))
                 .when_some(local_path.as_ref(), |this, p| {
                     this.child(
                         div()
@@ -1658,24 +1784,23 @@ impl ViewerApp {
                 .border_color(rgb(theme::BORDER))
                 .child(format!(
                     "[语音] {} {}",
-                    if file_name.is_empty() { "(未命名)" } else { file_name.as_str() },
+                    if file_name.is_empty() {
+                        "(未命名)"
+                    } else {
+                        file_name.as_str()
+                    },
                     duration_ms
                         .map(|d| format!("{:.1}s", d as f64 / 1000.0))
                         .unwrap_or_default()
                 ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::MUTED))
-                        .child(format!(
+                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
                             "md5={}{}",
                             md5,
                             local_path
                                 .as_ref()
                                 .map(|p| format!(" · {}", p))
                                 .unwrap_or_default()
-                        )),
-                )
+                        )))
                 .into_any_element(),
             Segment::Video {
                 file_name,
@@ -1696,24 +1821,23 @@ impl ViewerApp {
                 .border_color(rgb(theme::BORDER))
                 .child(format!(
                     "[视频] {} · {}x{} · {}s",
-                    if file_name.is_empty() { "(未命名)" } else { file_name.as_str() },
+                    if file_name.is_empty() {
+                        "(未命名)"
+                    } else {
+                        file_name.as_str()
+                    },
                     width,
                     height,
                     duration.unwrap_or(0)
                 ))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme::MUTED))
-                        .child(format!(
+                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
                             "md5={}{}",
                             md5,
                             local_path
                                 .as_ref()
                                 .map(|p| format!(" · {}", p))
                                 .unwrap_or_default()
-                        )),
-                )
+                        )))
                 .into_any_element(),
             Segment::Face { id, text } => div()
                 .px_2()
@@ -1735,7 +1859,11 @@ impl ViewerApp {
                 .text_sm()
                 .child(format!(
                     "[商城表情] {} (pack={})",
-                    if name.is_empty() { "(未命名)" } else { name.as_str() },
+                    if name.is_empty() {
+                        "(未命名)"
+                    } else {
+                        name.as_str()
+                    },
                     pack_id
                 ))
                 .into_any_element(),
@@ -1780,7 +1908,11 @@ impl ViewerApp {
                 .text_sm()
                 .child(format!(
                     "[红包] {}",
-                    if summary.is_empty() { "(无摘要)" } else { summary.as_str() }
+                    if summary.is_empty() {
+                        "(无摘要)"
+                    } else {
+                        summary.as_str()
+                    }
                 ))
                 .into_any_element(),
             Segment::Call {
@@ -1798,14 +1930,20 @@ impl ViewerApp {
                     call_type, duration, summary
                 ))
                 .into_any_element(),
-            Segment::Unknown { content_type, raw_len } => div()
+            Segment::Unknown {
+                content_type,
+                raw_len,
+            } => div()
                 .px_2()
                 .py_1()
                 .rounded_md()
                 .bg(rgb(theme::CARD))
                 .text_xs()
                 .text_color(rgb(theme::MUTED))
-                .child(format!("[未知消息段 type={} {} bytes]", content_type, raw_len))
+                .child(format!(
+                    "[未知消息段 type={} {} bytes]",
+                    content_type, raw_len
+                ))
                 .into_any_element(),
             Segment::Corrupted { msg_id } => div()
                 .px_2()
@@ -1973,12 +2111,10 @@ impl ViewerApp {
                                 .small()
                                 .ghost()
                                 .label("收起")
-                                .on_click(cx.listener(
-                                    |this, _: &ClickEvent, _, cx| {
-                                        this.show_search_results = false;
-                                        cx.notify();
-                                    },
-                                )),
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.show_search_results = false;
+                                    cx.notify();
+                                })),
                         ),
                 )
                 .child(
@@ -2030,18 +2166,24 @@ impl ViewerApp {
                 )
             })
             .unwrap_or_else(|| "未选择会话".into());
-        let total_msgs: i64 = self.state.all_sessions.iter().map(|s| s.msg_count.max(0)).sum();
-        let damaged = self
+        let total_msgs: i64 = self
             .state
             .all_sessions
             .iter()
-            .filter(|s| s.damaged)
-            .count();
+            .map(|s| s.msg_count.max(0))
+            .sum();
+        let damaged = self.state.all_sessions.iter().filter(|s| s.damaged).count();
         let (aux_profiles, aux_groups, aux_warnings) = self
             .state
             .db
             .as_ref()
-            .map(|db| (db.aux.profiles.len(), db.aux.groups.len(), db.aux.warnings.len()))
+            .map(|db| {
+                (
+                    db.aux.profiles.len(),
+                    db.aux.groups.len(),
+                    db.aux.warnings.len(),
+                )
+            })
             .unwrap_or((0, 0, 0));
         let diag = format!(
             "{} 会话 · {} 条消息 · 损坏会话 {} · 辅助资料 {}/{} 人/群{}",
@@ -2332,81 +2474,109 @@ impl ViewerApp {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        div()
-            .id("key-overlay")
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .w_full()
-            .h_full()
-            .bg(rgb(0x000000).opacity(0.45))
+        let mut left_actions = div().flex().flex_row().items_center().gap_2();
+        if key_store::is_supported() {
+            left_actions = left_actions.child(
+                Checkbox::new("remember-key")
+                    .small()
+                    .checked(self.remember_key)
+                    .label("记住密钥（DPAPI 加密保存）")
+                    .on_change(cx.listener(|this, checked: &bool, _window, cx| {
+                        this.remember_key = *checked;
+                        if !*checked {
+                            let _ = key_store::clear_saved_key();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut right_actions = div().flex().flex_row().items_center().gap_2();
+        if memory_key::is_supported() {
+            right_actions = right_actions.child(
+                Button::new("key-extract")
+                    .small()
+                    .label(if self.extracting_key {
+                        "扫描 QQ 进程…"
+                    } else {
+                        "从 QQ 进程提取"
+                    })
+                    .disabled(self.extracting_key)
+                    .on_click(cx.listener(Self::on_extract_key)),
+            );
+        }
+        right_actions = right_actions
+            .child(
+                Button::new("key-file")
+                    .small()
+                    .label("读取 .ntqq_key")
+                    .disabled(self.extracting_key)
+                    .on_click(cx.listener(Self::on_key_file_pick)),
+            )
+            .child(
+                Button::new("key-cancel")
+                    .small()
+                    .ghost()
+                    .label("取消")
+                    .on_click(cx.listener(Self::on_key_cancel)),
+            )
+            .child(
+                Button::new("key-confirm")
+                    .small()
+                    .primary()
+                    .label("解锁")
+                    .disabled(self.extracting_key)
+                    .on_click(cx.listener(Self::on_key_confirm)),
+            );
+
+        let mut dialog = div()
+            .w(px(620.))
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_lg()
+            .bg(rgb(theme::SURFACE))
+            .border_1()
+            .border_color(rgb(theme::BORDER))
             .child(
                 div()
-                    .w(px(480.))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_5()
-                    .rounded_lg()
-                    .bg(rgb(theme::SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("需要数据库密钥"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::MUTED))
-                            .child(format!(
-                                "{} 是加密库。请输入 32 位十六进制密钥或文本密钥（仅保存在内存，不写日志）。",
-                                pending
-                            )),
-                    )
-                    .child(Input::new(&self.key_input))
-                    .when_some(self.key_dialog_error.clone(), |this, err| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(theme::DANGER))
-                                .child(err),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("key-file")
-                                    .small()
-                                    .label("读取 .ntqq_key")
-                                    .on_click(cx.listener(Self::on_key_file_pick)),
-                            )
-                            .child(
-                                Button::new("key-cancel")
-                                    .small()
-                                    .ghost()
-                                    .label("取消")
-                                    .on_click(cx.listener(Self::on_key_cancel)),
-                            )
-                            .child(
-                                Button::new("key-confirm")
-                                    .small()
-                                    .primary()
-                                    .label("解锁")
-                                    .on_click(cx.listener(Self::on_key_confirm)),
-                            ),
-                    ),
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("需要数据库密钥"),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!(
+                        "{} 是加密库。输入 32 位十六进制密钥或文本密钥。密钥默认仅保存在内存；Windows 可选 DPAPI 加密保存，登录 QQ 后可显式点击“从 QQ 进程提取”（只读扫描、不注入、不修改 QQ）。",
+                        pending
+                    )),
+            )
+            .child(Input::new(&self.key_input));
+
+        if self.extracting_key {
+            dialog = dialog.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::ACCENT))
+                    .child("正在只读扫描 QQ 进程内存并校验候选密钥，可能需要数秒…"),
+            );
+        }
+        if let Some(err) = self.key_dialog_error.clone() {
+            dialog = dialog.child(div().text_xs().text_color(rgb(theme::DANGER)).child(err));
+        }
+        dialog = dialog.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(left_actions)
+                .child(right_actions),
+        );
+        dialog.into_any_element()
     }
 }
 
