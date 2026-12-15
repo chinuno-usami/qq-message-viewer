@@ -216,6 +216,52 @@ fn state_paging_search_and_export() {
 }
 
 #[test]
+fn jump_to_exact_message_and_from_cache() {
+    let dir = temp_dir("jump-exact");
+    let path = build_db(&dir);
+    let mut state = UiState::open(&path, None, None).unwrap();
+    state.page_size = 2;
+
+    // 精确消息定位：目标消息在页内，且同时提供前后上下文
+    let ix = state.jump_to_message_id(4, 5000).unwrap();
+    assert_eq!(ix, 0);
+    assert_eq!(
+        state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+    assert!(state.has_more_older);
+    assert!(!state.has_more_newer);
+
+    let ix = state.jump_to_message_id(3, 5000).unwrap();
+    assert_eq!(ix, 0);
+    assert_eq!(
+        state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    assert!(state.has_more_older);
+    assert!(state.has_more_newer);
+
+    // 缓存结果跨会话精确定位到 msg_id，而不是只按时间近似
+    let cache_path = dir.join("search-cache.sqlite");
+    state.open_search_cache(&cache_path).unwrap();
+    state.sync_search_cache(&CacheBuildOptions::new()).unwrap();
+    assert_eq!(
+        state
+            .search_cached("second", &CacheSearchFilter::default(), 10)
+            .unwrap(),
+        1
+    );
+    let hit = state.cache_results[0].clone();
+    let ix = state
+        .open_session_at_message(&hit.table_name, hit.chat_id, hit.msg_id, hit.time)
+        .unwrap();
+    assert_eq!(state.selected.as_ref().unwrap().id.chat_id, 11);
+    assert_eq!(state.messages[ix].msg_id, 10);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn hot_wal_can_be_explicitly_ignored() {
     let dir = temp_dir("hot-wal");
     let path = build_db(&dir);

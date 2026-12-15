@@ -407,6 +407,84 @@ impl UiState {
         self.search_results.clear();
     }
 
+    /// 应用后台搜索返回的本会话结果（自动套用当前媒体索引）。
+    pub fn set_search_results(&mut self, query: String, mut hits: Vec<Message>) -> usize {
+        self.apply_media(&mut hits);
+        let n = hits.len();
+        self.search_query = query;
+        self.search_results = hits;
+        self.error = None;
+        self.status = format!("搜索完成，命中 {} 条", n);
+        n
+    }
+
+    /// 应用后台缓存搜索返回的结果。
+    pub fn set_cache_results(&mut self, query: String, hits: Vec<CachedMessage>) -> usize {
+        let n = hits.len();
+        self.search_query = query;
+        self.cache_results = hits;
+        self.error = None;
+        self.status = format!("缓存搜索完成，命中 {} 条", n);
+        n
+    }
+
+    /// 在当前会话中精确跳到指定消息，返回该消息在 `messages` 中的索引。
+    /// `msg_id` 无效或不在当前会话时退化为按时间定位。
+    pub fn jump_to_message_id(&mut self, msg_id: i64, timestamp: i64) -> CoreResult<usize> {
+        let res = self.jump_to_message_id_inner(msg_id, timestamp);
+        self.record(res)
+    }
+
+    fn jump_to_message_id_inner(&mut self, msg_id: i64, timestamp: i64) -> CoreResult<usize> {
+        let session = self
+            .selected
+            .clone()
+            .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
+        let limit = self.page_size;
+        let result = {
+            let db = self
+                .db
+                .as_ref()
+                .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+            match db.around_message(&session, msg_id, limit)? {
+                Some((page, has_newer)) => Some((page, has_newer)),
+                None => None,
+            }
+        };
+        if let Some((mut page, has_newer)) = result {
+            self.apply_media(&mut page.messages);
+            let index = page
+                .messages
+                .iter()
+                .position(|m| m.msg_id == msg_id)
+                .unwrap_or_else(|| page.messages.len().saturating_sub(1));
+            self.messages = page.messages;
+            self.has_more_older = page.has_more;
+            self.has_more_newer = has_newer;
+            self.damaged = page.damaged;
+            self.error = None;
+            self.status = format!(
+                "已定位到消息 #{}（第 {} 条，共 {} 条）",
+                msg_id,
+                index + 1,
+                self.messages.len()
+            );
+            return Ok(index);
+        }
+        self.jump_to_time_inner(timestamp)?;
+        let index = self
+            .messages
+            .iter()
+            .rposition(|m| m.time <= timestamp)
+            .unwrap_or_else(|| self.messages.len().saturating_sub(1));
+        self.status = format!(
+            "未找到消息 #{}，已按时间定位到最近一条（第 {} 条）",
+            msg_id,
+            index + 1
+        );
+        Ok(index)
+    }
+
     /// 打开/创建本地 FTS5 搜索缓存。
     pub fn open_search_cache(&mut self, path: &Path) -> CoreResult<()> {
         let res = SearchCache::open(path).map(|c| {
@@ -493,13 +571,14 @@ impl UiState {
         }
     }
 
-    /// 从搜索缓存结果跳转到对应会话与时间点。
-    pub fn open_session_at_time(
+    /// 从搜索缓存结果跳转到对应会话与消息，返回目标消息在当前列表中的索引。
+    pub fn open_session_at_message(
         &mut self,
         table_name: &str,
         chat_id: i64,
+        msg_id: i64,
         timestamp: i64,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<usize> {
         let target = self
             .all_sessions
             .iter()
@@ -518,7 +597,18 @@ impl UiState {
         if !same {
             self.select_session(session)?;
         }
-        self.jump_to_time(timestamp)
+        self.jump_to_message_id(msg_id, timestamp)
+    }
+
+    /// 从搜索缓存结果跳转到对应会话与时间点。
+    pub fn open_session_at_time(
+        &mut self,
+        table_name: &str,
+        chat_id: i64,
+        timestamp: i64,
+    ) -> CoreResult<()> {
+        self.open_session_at_message(table_name, chat_id, 0, timestamp)
+            .map(|_| ())
     }
 
     pub fn refresh_stats(&mut self) -> Option<DbStats> {

@@ -4600,12 +4600,14 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gpui",
+ "gpui-base",
  "gpui-component",
  "gpui_platform",
  "qq-core",
  "rfd",
  "rusqlite",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

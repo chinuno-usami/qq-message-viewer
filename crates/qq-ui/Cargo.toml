@@ -9,20 +9,24 @@ description = "UI 状态层与 GPUI 桌面视图"
 default = []
 gpui = [
     "dep:gpui",
+    "dep:gpui-base",
     "dep:gpui_platform",
     "dep:gpui-component",
     "dep:chrono",
     "dep:rfd",
+    "dep:serde_json",
 ]
 
 [dependencies]
 qq-core = { path = "../qq-core" }
 serde = { version = "1", features = ["derive"] }
 gpui = { version = "=0.3.0", optional = true }
+gpui-base = { version = "=1.0.0", optional = true }
 gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11"], optional = true }
 gpui-component = { version = "=1.0.0", optional = true }
 chrono = { version = "0.4", optional = true }
 rfd = { version = "0.15", optional = true }
+serde_json = { version = "1", optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

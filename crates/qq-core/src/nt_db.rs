@@ -1022,6 +1022,85 @@ impl NtDatabase {
         }
     }
 
+    /// 精确消息定位：按主键 `[40001]` 找到消息所在位置，返回包含该消息及其前后上下文的一页。
+    /// 若消息不存在或不属于当前会话则返回 `Ok(None)`。
+    pub fn around_message(
+        &self,
+        session: &Session,
+        msg_id: i64,
+        limit: usize,
+    ) -> CoreResult<Option<(MessagePage, bool)>> {
+        if msg_id <= 0 || limit == 0 {
+            return Ok(None);
+        }
+        let (table, key_col) = Self::table_and_key_col(session)?;
+        let is_c2c = session.id.table == "c2c_msg_table";
+        let conn = self.conn.conn();
+        let sql = format!("SELECT [40027],{key_col},[40001] FROM {table} WHERE [40001]=? LIMIT 1");
+        let row = conn.query_row(&sql, rusqlite::params![msg_id], |r| {
+            Ok((
+                val_i64(row_val(r, 0)),
+                val_i64(row_val(r, 1)),
+                val_i64(row_val(r, 2)),
+            ))
+        });
+        let (chat_id, key, id) = match row {
+            Ok(v) => v,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(CoreError::classify_sqlite(e)),
+        };
+        if chat_id != session.id.chat_id {
+            return Ok(None);
+        }
+        let cursor = if is_c2c {
+            Cursor {
+                time: key,
+                seq: 0,
+                msg_id: id,
+            }
+        } else {
+            Cursor {
+                time: 0,
+                seq: key,
+                msg_id: id,
+            }
+        };
+        let older_limit = (limit / 2).max(1).min(limit);
+        let newer_limit = limit.saturating_sub(older_limit);
+        let inclusive = Cursor {
+            msg_id: id.saturating_add(1),
+            ..cursor.clone()
+        };
+        let older = self.before(session, &inclusive, older_limit)?;
+        let mut messages = older.messages;
+        let mut has_more_older = older.has_more;
+        let has_more_newer;
+        let mut damaged = older.damaged;
+        let mut skipped = older.skipped;
+        if newer_limit > 0 {
+            let newer = self.after(session, &cursor, newer_limit)?;
+            has_more_newer = newer.has_more;
+            damaged |= newer.damaged;
+            skipped += newer.skipped;
+            messages.extend(newer.messages);
+        } else {
+            let last = cursor.clone();
+            has_more_newer = !self.after(session, &last, 1)?.messages.is_empty();
+        }
+        if messages.is_empty() {
+            has_more_older = false;
+        }
+        Ok(Some((
+            MessagePage {
+                messages,
+                has_more: has_more_older,
+                damaged,
+                skipped,
+            },
+            has_more_newer,
+        )))
+    }
+
     /// 会话内搜索（后台线程调用；最新命中优先）。
     pub fn search_session(
         &self,
