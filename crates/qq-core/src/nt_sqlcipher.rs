@@ -34,8 +34,8 @@ const HMAC_LEN: usize = 20;
 /// 单个 NTQQ/SQLCipher 4 数据库的解密器（持有派生密钥，不写日志）。
 pub struct PageDecryptor {
     salt: [u8; 16],
-    enc_key: [u8; 32],
     hmac_key: [u8; 32],
+    cipher: Aes256,
 }
 
 impl PageDecryptor {
@@ -48,10 +48,11 @@ impl PageDecryptor {
         let hk = pbkdf2_hmac_sha512(&enc_key, &salt_hmac, 2, 32);
         let mut hmac_key = [0u8; 32];
         hmac_key.copy_from_slice(&hk[..32]);
+        let cipher = Aes256::new_from_slice(&enc_key).expect("AES-256 key is 32 bytes");
         Self {
             salt,
-            enc_key,
             hmac_key,
+            cipher,
         }
     }
 
@@ -91,24 +92,23 @@ impl PageDecryptor {
         if ct.len() % 16 != 0 {
             return Err(pgno);
         }
-        let cipher = Aes256::new_from_slice(&self.enc_key).map_err(|_| pgno)?;
-        let mut plain_ct = vec![0u8; ct.len()];
+        let mut out = [0u8; CIPHER_PAGE_SIZE];
+        let out_start = if pgno == 1 {
+            out[..16].copy_from_slice(b"SQLite format 3\0");
+            16
+        } else {
+            0
+        };
         let mut prev = [0u8; 16];
         prev.copy_from_slice(iv);
         for (ci, chunk) in ct.chunks_exact(16).enumerate() {
             let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(chunk);
-            cipher.decrypt_block(&mut block);
+            self.cipher.decrypt_block(&mut block);
+            let base = out_start + ci * 16;
             for j in 0..16 {
-                plain_ct[ci * 16 + j] = block[j] ^ prev[j];
+                out[base + j] = block[j] ^ prev[j];
             }
             prev.copy_from_slice(chunk);
-        }
-        let mut out = [0u8; CIPHER_PAGE_SIZE];
-        if pgno == 1 {
-            out[..16].copy_from_slice(b"SQLite format 3\0");
-            out[16..16 + plain_ct.len()].copy_from_slice(&plain_ct);
-        } else {
-            out[..plain_ct.len()].copy_from_slice(&plain_ct);
         }
         Ok(out)
     }
@@ -222,15 +222,11 @@ impl EncryptedConnection {
         let salt = read_salt(path)?;
         let decryptor = PageDecryptor::new(passphrase, salt);
         let (vfs, state) = OffsetVfs::register(Arc::new(decryptor), path)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI;
-        // immutable=1: 只读且忽略锁/WAL，避免在只读打开时创建 -shm/-wal
+        // 不使用 SQLite URI：自研 VFS 本身只读且声明 SQLITE_IOCAP_IMMUTABLE，
+        // 直接传普通绝对路径，避免路径含 % / ? / # 时被 URI 解析改写。
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let mut uri = String::from("file:");
-        uri.push_str(&abs.to_string_lossy().replace('\\', "/"));
-        uri.push_str("?immutable=1");
-        let conn = match Connection::open_with_flags_and_vfs(&uri, flags, vfs.name()) {
+        let conn = match Connection::open_with_flags_and_vfs(&abs, flags, vfs.name()) {
             Ok(c) => c,
             Err(e) => {
                 if let Some(vfs_err) = state.take_last() {
@@ -307,10 +303,7 @@ pub fn open_database_connection(
 ) -> CoreResult<Box<dyn ReadOnlyConn>> {
     if is_plain_sqlite(path) {
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let uri = format!(
-            "file:{}?immutable=1",
-            abs.to_string_lossy().replace('\\', "/")
-        );
+        let uri = format!("file:{}?immutable=1", encode_uri_path(&abs));
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI;
@@ -325,6 +318,24 @@ pub fn open_database_connection(
     let enc = EncryptedConnection::open(path, pass.as_slice())?;
     validate_nt_connection(enc.connection(), enc.vfs_state())?;
     Ok(Box::new(enc))
+}
+
+/// 把本地路径编码为 SQLite `file:` URI 的路径部分。
+/// 保留 `A-Za-z0-9-._~/:`，其余字节（空格、`%`、`?`、`#`、非 ASCII 等）按 UTF-8 百分号编码。
+fn encode_uri_path(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        let keep =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{:02X}", b));
+        }
+    }
+    out
 }
 
 /// 只读连接抽象，便于明文/加密统一访问。
@@ -371,8 +382,19 @@ mod tests {
         let salt = [0u8; 16];
         let d1 = PageDecryptor::new(b"hello-key", salt);
         let d2 = PageDecryptor::new(b"hello-key", salt);
-        assert_eq!(d1.enc_key, d2.enc_key);
         assert_eq!(d1.hmac_key, d2.hmac_key);
         assert!(d1.decrypt_page(1, &[0u8; CIPHER_PAGE_SIZE]).is_err());
+        // 相同输入构造出的解密器行为一致
+        let raw = [0u8; CIPHER_PAGE_SIZE];
+        assert_eq!(d1.decrypt_page(2, &raw), d2.decrypt_page(2, &raw));
+    }
+
+    #[test]
+    fn uri_path_encodes_special_chars() {
+        let p = Path::new("/tmp/a b%20?x#y/中文.db");
+        let encoded = encode_uri_path(p);
+        assert_eq!(encoded, "/tmp/a%20b%2520%3Fx%23y/%E4%B8%AD%E6%96%87.db");
+        assert!(!encoded.contains('?'));
+        assert!(!encoded.contains('#'));
     }
 }

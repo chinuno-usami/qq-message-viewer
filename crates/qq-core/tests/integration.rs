@@ -90,6 +90,7 @@ CREATE TABLE group_msg_table(
   [40062] BLOB,[40083] INTEGER,[40084] INTEGER,[40008] INTEGER,[40009] INTEGER
 );
 CREATE INDEX group_msg_table_idx40027_40003 ON group_msg_table([40027],[40003]);
+CREATE INDEX group_msg_table_idx40027_40058 ON group_msg_table([40027],[40058]);
 CREATE TABLE dataline_msg_table(
   [40001] INTEGER PRIMARY KEY,[40003] INTEGER,[40010] INTEGER,[40011] INTEGER,
   [40020] TEXT,[40021] TEXT,[40027] INTEGER,[40030] INTEGER,[40033] INTEGER,
@@ -902,5 +903,130 @@ fn search_cache_fts_incremental_and_resume() {
     );
     drop(db);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_shared_reuses_aux_and_self_identity() {
+    let dir = temp_dir("shared");
+    let db_path = build_small_db(&dir);
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    assert_eq!(db.self_uid.as_deref(), Some("u_me"));
+    assert_eq!(db.self_uin, Some(1));
+    let aux = db.aux.clone();
+    let sessions = db.list_sessions().unwrap();
+    let group = sessions
+        .iter()
+        .find(|s| s.id.table == "group_msg_table")
+        .unwrap()
+        .clone();
+    // 删除辅助库文件，证明 open_shared 不会重新解析 profile/group
+    let _ = std::fs::remove_file(dir.join("profile_info.db"));
+    let _ = std::fs::remove_file(dir.join("group_info.db"));
+    let shared =
+        NtDatabase::open_shared(&db_path, None, false, aux, db.self_uid.clone(), db.self_uin)
+            .unwrap();
+    assert_eq!(shared.self_uid, db.self_uid);
+    assert_eq!(shared.self_uin, db.self_uin);
+    let filter = SearchFilter {
+        keyword: Some("hello".into()),
+        ..Default::default()
+    };
+    let hits = shared.search_session(&group, &filter, 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].sender_card, "群名片A");
+    // 本机身份被复用：u_me 的消息 is_self
+    let filter = SearchFilter {
+        keyword: Some("我在群里".into()),
+        ..Default::default()
+    };
+    let hits = shared.search_session(&group, &filter, 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].is_self, "shared self identity should mark u_me");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_around_time_uses_date_bucket_index() {
+    let dir = temp_dir("bucket");
+    let db_path = dir.join("nt_msg.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    let base: i64 = 1_704_038_400; // 某天 UTC+8 本地 0 点（且 > 0）
+    let bucket = |day: i64| base + day * 86_400;
+    for day in 0..3i64 {
+        for k in 0..5i64 {
+            let id = 1000 + day * 10 + k;
+            let seq = day * 10 + k + 1;
+            let time = bucket(day) + k * 3600 + 60;
+            let body = msg_body_text(&format!("d{day}k{k}"));
+            conn.execute(
+                "INSERT INTO group_msg_table ([40001],[40003],[40010],[40011],[40020],[40021],[40027],[40030],[40033],[40050],[40058],[40090],[40093],[40800]) VALUES (?1,?2,2,2,?3,'5001',500,5001,1001,?4,?5,'','Alice',?6)",
+                rusqlite::params![id, seq, format!("u_{}", 1000 + k), time, bucket(day), body],
+            )
+            .unwrap();
+        }
+    }
+    // 查询计划确实使用 (40027,40058) 日期桶索引
+    let plan: Vec<String> = conn
+        .prepare("EXPLAIN QUERY PLAN SELECT [40003],[40001] FROM group_msg_table WHERE [40027]=?1 AND [40058]=?2 AND [40050]<=?3")
+        .unwrap()
+        .query_map(rusqlite::params![500i64, bucket(1), bucket(1) + 10], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(
+        plan.iter().any(|p| p.contains("idx40027_40058")),
+        "planner should use date bucket index, got: {:?}",
+        plan
+    );
+    drop(conn);
+
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    let session = db
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id.table == "group_msg_table")
+        .unwrap();
+    let ids = |ts: i64, limit: usize| -> Vec<i64> {
+        db.around_time(&session, ts, limit)
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.msg_id)
+            .collect()
+    };
+    // 目标落在第 2 天 k=2 之后：应包含截至 1012 的最近 4 条
+    let ts = bucket(1) + 2 * 3600 + 100;
+    assert_eq!(ids(ts, 4), vec![1004, 1010, 1011, 1012]);
+    // 目标早于第 2 天第一条：应回退到前一天最后一条 1004
+    let ts = bucket(1) + 10;
+    assert_eq!(ids(ts, 4), vec![1001, 1002, 1003, 1004]);
+    // 目标早于全部消息：回退 latest（最后 limit 条）
+    let ts = bucket(0) - 500;
+    assert_eq!(ids(ts, 3), vec![1022, 1023, 1024]);
+    // 目标恰为最后一条
+    let ts = bucket(2) + 4 * 3600 + 60;
+    assert_eq!(ids(ts, 2), vec![1023, 1024]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn weird_path_with_percent_space_and_unicode_opens() {
+    let dir = temp_dir("weird %20 空格 中文");
+    let _db_path = build_small_db(&dir);
+    // 明文路径含 %20/空格/中文：URI 编码后不能被二次解码破坏
+    let db = NtDatabase::open(&_db_path, None).unwrap();
+    assert_eq!(db.list_sessions().unwrap().len(), 4);
+    drop(db);
+    // 加密路径同样含特殊字符（自研 VFS 走普通路径，不走 URI）
+    let enc = dir.join("enc %20 中文.db");
+    let pass = Passphrase::from_input("00112233445566778899aabbccddeeff").unwrap();
+    encrypt_nt_db(&_db_path, &enc, pass.as_slice());
+    let db = NtDatabase::open(&enc, Some(&pass)).unwrap();
+    assert_eq!(db.list_sessions().unwrap().len(), 4);
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

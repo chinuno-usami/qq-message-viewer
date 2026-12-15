@@ -263,20 +263,17 @@ unsafe extern "C" fn vfs_x_open(
 }
 
 fn strip_uri(name: &str) -> String {
-    let mut s = name;
+    // 普通路径直接原样返回：SQLite 已对 file: URI 做过百分号解码，
+    // 这里再解码会破坏文件名中字面的 %xx（例如目录名 `a%20b`）。
     if let Some(rest) = name.strip_prefix("file:") {
         let rest = match rest.find('?') {
             Some(q) => &rest[..q],
             None => rest,
         };
-        s = if let Some(r) = rest.strip_prefix("//") {
-            r
-        } else {
-            rest
-        };
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        return percent_decode(rest);
     }
-    // 解码 %xx（保守只处理常见 %20 等不需要完全解码；路径通常无特殊字符）
-    percent_decode(s)
+    name.to_string()
 }
 
 fn percent_decode(s: &str) -> String {

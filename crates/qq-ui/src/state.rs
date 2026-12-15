@@ -9,10 +9,18 @@ use qq_core::export::{export_html_file, export_mhtml_file};
 use qq_core::key_provider::Passphrase;
 use qq_core::media::{apply_media_index, MediaIndex};
 use qq_core::model::{Message, Session, SessionKind};
-use qq_core::nt_db::{Cursor, DbStats, NtDatabase, SearchFilter};
+use qq_core::nt_db::{Cursor, DbStats, MessagePage, NtDatabase, SearchFilter};
 use qq_core::search_cache::{
     CacheBuildOptions, CacheBuildStats, CacheSearchFilter, CachedMessage, SearchCache,
 };
+
+/// 精确跳转/时间跳转的后台查询结果。
+pub enum JumpTarget {
+    /// 按 msg_id 精确命中（附 has_more_newer）。
+    Message(MessagePage, bool),
+    /// 未命中 msg_id，退化为时间定位（附 has_more_newer）。
+    Time(MessagePage, bool),
+}
 
 pub struct UiState {
     pub db: Option<NtDatabase>,
@@ -224,17 +232,23 @@ impl UiState {
                 .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
             db.latest(&session, limit)?
         };
-        let mut messages = page.messages;
-        self.apply_media(&mut messages);
+        self.apply_selected_page(session, page);
+        Ok(())
+    }
+
+    /// 应用后台取回的“选中会话首页”结果。
+    pub fn apply_selected_page(&mut self, session: Session, mut page: MessagePage) -> usize {
+        self.apply_media(&mut page.messages);
+        let n = page.messages.len();
         self.selected = Some(session);
-        self.messages = messages;
+        self.messages = page.messages;
         self.has_more_older = page.has_more;
         self.has_more_newer = false;
         self.damaged = page.damaged;
         self.search_results.clear();
         self.loading = false;
-        self.status = format!("已载入 {} 条消息", self.messages.len());
-        Ok(())
+        self.status = format!("已载入 {} 条消息", n);
+        n
     }
 
     pub fn load_older(&mut self) -> CoreResult<usize> {
@@ -257,13 +271,42 @@ impl UiState {
             msg_id: first.msg_id,
         };
         let limit = self.page_size;
-        let mut page = {
+        let page = {
             let db = self
                 .db
                 .as_ref()
                 .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
             db.before(&session, &cursor, limit)?
         };
+        Ok(self.apply_older_page(page))
+    }
+
+    /// 当前会话更早一页的游标（供后台取数使用）。
+    pub fn older_cursor(&self) -> Option<Cursor> {
+        if !self.has_more_older {
+            return None;
+        }
+        self.messages.first().map(|m| Cursor {
+            time: m.time,
+            seq: m.seq,
+            msg_id: m.msg_id,
+        })
+    }
+
+    /// 当前会话更新一页的游标（供后台取数使用）。
+    pub fn newer_cursor(&self) -> Option<Cursor> {
+        if !self.has_more_newer {
+            return None;
+        }
+        self.messages.last().map(|m| Cursor {
+            time: m.time,
+            seq: m.seq,
+            msg_id: m.msg_id,
+        })
+    }
+
+    /// 应用后台取回的“更早一页”结果，返回本次取回条数。
+    pub fn apply_older_page(&mut self, mut page: MessagePage) -> usize {
         self.apply_media(&mut page.messages);
         let added = page.messages.len();
         self.has_more_older = page.has_more;
@@ -280,7 +323,7 @@ impl UiState {
             self.messages.extend(current);
         }
         self.status = format!("已加载更早消息 +{}（共 {} 条）", added, self.messages.len());
-        Ok(added)
+        added
     }
 
     pub fn load_newer(&mut self) -> CoreResult<usize> {
@@ -303,13 +346,18 @@ impl UiState {
             msg_id: last.msg_id,
         };
         let limit = self.page_size;
-        let mut page = {
+        let page = {
             let db = self
                 .db
                 .as_ref()
                 .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
             db.after(&session, &cursor, limit)?
         };
+        Ok(self.apply_newer_page(page))
+    }
+
+    /// 应用后台取回的“更新一页”结果，返回本次取回条数。
+    pub fn apply_newer_page(&mut self, mut page: MessagePage) -> usize {
         self.apply_media(&mut page.messages);
         let added = page.messages.len();
         self.has_more_newer = page.has_more && added > 0;
@@ -321,7 +369,7 @@ impl UiState {
             }
         }
         self.status = format!("已加载更新消息 +{}（共 {} 条）", added, self.messages.len());
-        Ok(added)
+        added
     }
 
     pub fn jump_to_time(&mut self, timestamp: i64) -> CoreResult<()> {
@@ -335,33 +383,125 @@ impl UiState {
             .clone()
             .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
         let limit = self.page_size;
-        let result = {
+        let (page, has_newer) = {
             let db = self
                 .db
                 .as_ref()
                 .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
-            let mut page = db.around_time(&session, timestamp, limit)?;
-            let has_newer = if let Some(last) = page.messages.last() {
-                let c = Cursor {
-                    time: last.time,
-                    seq: last.seq,
-                    msg_id: last.msg_id,
-                };
-                !db.after(&session, &c, 1)?.messages.is_empty()
-            } else {
-                false
-            };
-            page.has_more &= page.messages.len() >= limit;
-            (page, has_newer)
+            Self::fetch_time_page(db, &session, timestamp, limit)?
         };
-        let (mut page, has_newer) = result;
+        self.apply_time_jump(timestamp, page, has_newer);
+        Ok(())
+    }
+
+    /// 供后台线程调用：查询时间点附近一页，并计算是否还有更新消息。
+    pub fn fetch_time_page(
+        db: &NtDatabase,
+        session: &Session,
+        timestamp: i64,
+        limit: usize,
+    ) -> CoreResult<(MessagePage, bool)> {
+        let mut page = db.around_time(session, timestamp, limit)?;
+        let has_newer = if let Some(last) = page.messages.last() {
+            let c = Cursor {
+                time: last.time,
+                seq: last.seq,
+                msg_id: last.msg_id,
+            };
+            !db.after(session, &c, 1)?.messages.is_empty()
+        } else {
+            false
+        };
+        page.has_more &= page.messages.len() >= limit;
+        Ok((page, has_newer))
+    }
+
+    /// 供后台线程调用：按 msg_id 精确定位，未命中则退化到时间定位。
+    pub fn fetch_jump_page(
+        db: &NtDatabase,
+        session: &Session,
+        msg_id: i64,
+        timestamp: i64,
+        limit: usize,
+    ) -> CoreResult<JumpTarget> {
+        if msg_id > 0 {
+            if let Some((page, has_newer)) = db.around_message(session, msg_id, limit)? {
+                return Ok(JumpTarget::Message(page, has_newer));
+            }
+        }
+        let (page, has_newer) = Self::fetch_time_page(db, session, timestamp, limit)?;
+        Ok(JumpTarget::Time(page, has_newer))
+    }
+
+    /// 应用后台取回的“时间跳转”结果。
+    pub fn apply_time_jump(&mut self, timestamp: i64, mut page: MessagePage, has_newer: bool) {
         self.apply_media(&mut page.messages);
         self.messages = page.messages;
         self.has_more_older = page.has_more;
         self.has_more_newer = has_newer;
         self.damaged = page.damaged;
         self.status = format!("已跳转到时间点 {}（{} 条）", timestamp, self.messages.len());
-        Ok(())
+    }
+
+    /// 应用后台取回的精确跳转结果，返回目标消息在 `messages` 中的索引。
+    pub fn apply_jump(&mut self, msg_id: i64, timestamp: i64, target: JumpTarget) -> usize {
+        match target {
+            JumpTarget::Message(mut page, has_newer) => {
+                self.apply_media(&mut page.messages);
+                let index = page
+                    .messages
+                    .iter()
+                    .position(|m| m.msg_id == msg_id)
+                    .unwrap_or_else(|| page.messages.len().saturating_sub(1));
+                self.messages = page.messages;
+                self.has_more_older = page.has_more;
+                self.has_more_newer = has_newer;
+                self.damaged = page.damaged;
+                self.error = None;
+                self.status = format!(
+                    "已定位到消息 #{}（第 {} 条，共 {} 条）",
+                    msg_id,
+                    index + 1,
+                    self.messages.len()
+                );
+                index
+            }
+            JumpTarget::Time(page, has_newer) => {
+                self.apply_time_jump(timestamp, page, has_newer);
+                let index = self
+                    .messages
+                    .iter()
+                    .rposition(|m| m.time <= timestamp)
+                    .unwrap_or_else(|| self.messages.len().saturating_sub(1));
+                self.status = format!(
+                    "未找到消息 #{}，已按时间定位到最近一条（第 {} 条）",
+                    msg_id,
+                    index + 1
+                );
+                index
+            }
+        }
+    }
+
+    /// 跳转到指定会话并应用该会话内的精确/时间定位结果。
+    pub fn apply_open_at_message(
+        &mut self,
+        session: Session,
+        msg_id: i64,
+        timestamp: i64,
+        target: JumpTarget,
+    ) -> usize {
+        let same = self
+            .selected
+            .as_ref()
+            .map(|s| same_session(s, &session))
+            .unwrap_or(false);
+        if !same {
+            self.selected = Some(session);
+            self.search_results.clear();
+            self.loading = false;
+        }
+        self.apply_jump(msg_id, timestamp, target)
     }
 
     /// 在当前会话按关键词/发送者/时间范围搜索（同步；大库建议在后台线程调用）。
@@ -441,48 +581,14 @@ impl UiState {
             .clone()
             .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
         let limit = self.page_size;
-        let result = {
+        let target = {
             let db = self
                 .db
                 .as_ref()
                 .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
-            match db.around_message(&session, msg_id, limit)? {
-                Some((page, has_newer)) => Some((page, has_newer)),
-                None => None,
-            }
+            Self::fetch_jump_page(db, &session, msg_id, timestamp, limit)?
         };
-        if let Some((mut page, has_newer)) = result {
-            self.apply_media(&mut page.messages);
-            let index = page
-                .messages
-                .iter()
-                .position(|m| m.msg_id == msg_id)
-                .unwrap_or_else(|| page.messages.len().saturating_sub(1));
-            self.messages = page.messages;
-            self.has_more_older = page.has_more;
-            self.has_more_newer = has_newer;
-            self.damaged = page.damaged;
-            self.error = None;
-            self.status = format!(
-                "已定位到消息 #{}（第 {} 条，共 {} 条）",
-                msg_id,
-                index + 1,
-                self.messages.len()
-            );
-            return Ok(index);
-        }
-        self.jump_to_time_inner(timestamp)?;
-        let index = self
-            .messages
-            .iter()
-            .rposition(|m| m.time <= timestamp)
-            .unwrap_or_else(|| self.messages.len().saturating_sub(1));
-        self.status = format!(
-            "未找到消息 #{}，已按时间定位到最近一条（第 {} 条）",
-            msg_id,
-            index + 1
-        );
-        Ok(index)
+        Ok(self.apply_jump(msg_id, timestamp, target))
     }
 
     /// 打开/创建本地 FTS5 搜索缓存。
@@ -589,15 +695,15 @@ impl UiState {
             self.error = Some(msg.clone());
             return Err(qq_core::error::CoreError::NotNtDatabase(msg));
         };
-        let same = self
-            .selected
-            .as_ref()
-            .map(|s| same_session(s, &session))
-            .unwrap_or(false);
-        if !same {
-            self.select_session(session)?;
-        }
-        self.jump_to_message_id(msg_id, timestamp)
+        let limit = self.page_size;
+        let target = {
+            let db = self
+                .db
+                .as_ref()
+                .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+            Self::fetch_jump_page(db, &session, msg_id, timestamp, limit)?
+        };
+        Ok(self.apply_open_at_message(session, msg_id, timestamp, target))
     }
 
     /// 从搜索缓存结果跳转到对应会话与时间点。

@@ -7,6 +7,7 @@
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use chrono::{Local, TimeZone};
 use gpui::prelude::{FluentBuilder as _, *};
@@ -24,6 +25,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{
     v_virtual_list, Disableable as _, Root, Sizable as _, VirtualListScrollHandle,
 };
+use qq_core::aux_db::AuxData;
 use qq_core::error::{CoreError, CoreResult};
 use qq_core::key_provider::Passphrase;
 use qq_core::media::MediaIndex;
@@ -35,6 +37,29 @@ use qq_core::{key_store, memory_key};
 
 use crate::state::UiState;
 use crate::theme;
+
+/// 后台任务打开只读连接所需的共享参数（辅助库/本机身份来自主连接，避免重扫与重复解析）。
+struct BgDb {
+    path: PathBuf,
+    key: Option<Passphrase>,
+    ignore_hot_wal: bool,
+    aux: Arc<AuxData>,
+    self_uid: Option<String>,
+    self_uin: Option<i64>,
+}
+
+impl BgDb {
+    fn open(&self) -> CoreResult<NtDatabase> {
+        NtDatabase::open_shared(
+            &self.path,
+            self.key.as_ref(),
+            self.ignore_hot_wal,
+            self.aux.clone(),
+            self.self_uid.clone(),
+            self.self_uin,
+        )
+    }
+}
 
 #[derive(Clone, Default)]
 struct StartupArgs {
@@ -685,6 +710,7 @@ pub struct ViewerApp {
     ignore_hot_wal: bool,
     searching: bool,
     search_seq: u64,
+    nav_seq: u64,
     highlight_msg_id: Option<i64>,
     detail_overlay: Option<DetailOverlay>,
 }
@@ -779,6 +805,7 @@ impl ViewerApp {
             ignore_hot_wal: false,
             searching: false,
             search_seq: 0,
+            nav_seq: 0,
             highlight_msg_id: None,
             detail_overlay: None,
         };
@@ -803,6 +830,23 @@ impl ViewerApp {
         }
 
         app
+    }
+
+    fn bg_db(&self) -> Option<BgDb> {
+        let db = self.state.db.as_ref()?;
+        Some(BgDb {
+            path: db.path().to_path_buf(),
+            key: self.passphrase.clone(),
+            ignore_hot_wal: self.ignore_hot_wal,
+            aux: db.aux.clone(),
+            self_uid: db.self_uid.clone(),
+            self_uin: db.self_uin,
+        })
+    }
+
+    fn next_nav_seq(&mut self) -> u64 {
+        self.nav_seq = self.nav_seq.wrapping_add(1);
+        self.nav_seq
     }
 
     fn open_database(
@@ -1254,7 +1298,7 @@ impl ViewerApp {
             self.state.error = Some("请先选择会话".into());
             return;
         };
-        let Some(db_path) = self.current_db_path.clone() else {
+        let Some(bg) = self.bg_db() else {
             self.state.error = Some("尚未打开数据库".into());
             return;
         };
@@ -1278,11 +1322,9 @@ impl ViewerApp {
         self.searching = true;
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
-        let key = self.passphrase.clone();
-        let ignore_hot_wal = self.ignore_hot_wal;
         let query_for_status = keyword;
         let task = cx.background_spawn(async move {
-            let db = NtDatabase::open_with_options(&db_path, key.as_ref(), ignore_hot_wal)?;
+            let db = bg.open()?;
             db.search_session(&session, &filter, 300)
         });
         cx.spawn(async move |this, cx| {
@@ -1396,50 +1438,130 @@ impl ViewerApp {
     }
 
     fn jump_to_timestamp(&mut self, ts: i64, cx: &mut Context<Self>) {
-        if self.state.selected.is_none() {
+        let Some(session) = self.state.selected.clone() else {
             self.state.error = Some("请先选择会话".into());
             cx.notify();
             return;
-        }
+        };
+        let Some(bg) = self.bg_db() else {
+            self.state.error = Some("未打开数据库".into());
+            cx.notify();
+            return;
+        };
         self.state.error = None;
-        match self.state.jump_to_time(ts) {
-            Ok(()) => {
-                if self.state.messages.is_empty() {
+        let limit = self.state.page_size;
+        let seq = self.next_nav_seq();
+        let task = cx.background_spawn(async move {
+            let db = bg.open()?;
+            UiState::fetch_time_page(&db, &session, ts, limit)
+        });
+        cx.spawn(async move |this, cx| {
+            let result: CoreResult<(qq_core::nt_db::MessagePage, bool)> = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.nav_seq != seq {
                     return;
                 }
-                let ix = self
-                    .state
-                    .messages
-                    .iter()
-                    .rposition(|m| m.time <= ts)
-                    .unwrap_or_else(|| self.state.messages.len().saturating_sub(1));
-                self.highlight_msg_id = self.state.messages.get(ix).map(|m| m.msg_id);
-                self.message_scroll
-                    .scroll_to_item(ix, ScrollStrategy::Center);
-            }
-            Err(e) => {
-                self.state.error = Some(e.to_string());
-            }
-        }
+                match result {
+                    Ok((page, has_newer)) => {
+                        view.state.apply_time_jump(ts, page, has_newer);
+                        if !view.state.messages.is_empty() {
+                            let ix = view
+                                .state
+                                .messages
+                                .iter()
+                                .rposition(|m| m.time <= ts)
+                                .unwrap_or_else(|| view.state.messages.len().saturating_sub(1));
+                            view.highlight_msg_id = view.state.messages.get(ix).map(|m| m.msg_id);
+                            view.message_scroll
+                                .scroll_to_item(ix, ScrollStrategy::Center);
+                        }
+                    }
+                    Err(e) => {
+                        view.state.error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn on_load_older(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        match self.state.load_older() {
-            Ok(0) => {}
-            Ok(_) => {
-                self.message_scroll.scroll_to_item(0, ScrollStrategy::Top);
-            }
-            Err(e) => self.state.error = Some(e.to_string()),
-        }
+        let (Some(session), Some(cursor)) =
+            (self.state.selected.clone(), self.state.older_cursor())
+        else {
+            return;
+        };
+        let Some(bg) = self.bg_db() else {
+            self.state.error = Some("未打开数据库".into());
+            cx.notify();
+            return;
+        };
+        let limit = self.state.page_size;
+        let seq = self.next_nav_seq();
+        let task = cx.background_spawn(async move {
+            let db = bg.open()?;
+            db.before(&session, &cursor, limit)
+        });
+        cx.spawn(async move |this, cx| {
+            let result: CoreResult<qq_core::nt_db::MessagePage> = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.nav_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        view.state.error = None;
+                        if view.state.apply_older_page(page) > 0 {
+                            view.message_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
+                    }
+                    Err(e) => view.state.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     fn on_load_newer(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        match self.state.load_newer() {
-            Ok(n) if n > 0 => self.message_scroll.scroll_to_bottom(),
-            Ok(_) => {}
-            Err(e) => self.state.error = Some(e.to_string()),
-        }
+        let (Some(session), Some(cursor)) =
+            (self.state.selected.clone(), self.state.newer_cursor())
+        else {
+            return;
+        };
+        let Some(bg) = self.bg_db() else {
+            self.state.error = Some("未打开数据库".into());
+            cx.notify();
+            return;
+        };
+        let limit = self.state.page_size;
+        let seq = self.next_nav_seq();
+        let task = cx.background_spawn(async move {
+            let db = bg.open()?;
+            db.after(&session, &cursor, limit)
+        });
+        cx.spawn(async move |this, cx| {
+            let result: CoreResult<qq_core::nt_db::MessagePage> = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.nav_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        view.state.error = None;
+                        if view.state.apply_newer_page(page) > 0 {
+                            view.message_scroll.scroll_to_bottom();
+                        }
+                    }
+                    Err(e) => view.state.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1461,15 +1583,19 @@ impl ViewerApp {
         self.state.error = None;
         self.state.status = "正在增量同步搜索缓存（单次最多约 20 个会话 / 5 万条消息）…".into();
 
-        let key = self.passphrase.clone();
-        let ignore_hot_wal = self.ignore_hot_wal;
+        let Some(bg) = self.bg_db() else {
+            self.cache_syncing = false;
+            self.state.error = Some("请先打开数据库".into());
+            cx.notify();
+            return;
+        };
         let options = CacheBuildOptions {
             max_messages: Some(50_000),
             max_sessions: Some(20),
             page_size: 512,
         };
         let task = cx.background_spawn(async move {
-            let db = NtDatabase::open_with_options(&db_path, key.as_ref(), ignore_hot_wal)?;
+            let db = bg.open()?;
             let mut cache = SearchCache::open(&cache_path)?;
             cache.sync_db(&db, &options)
         });
@@ -1599,31 +1725,88 @@ impl ViewerApp {
     }
 
     fn select_session_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(session) = self.state.sessions.get(ix).cloned() else {
+            self.state.error = Some(format!("会话索引越界: {}", ix));
+            cx.notify();
+            return;
+        };
         self.search_seq = self.search_seq.wrapping_add(1);
         self.searching = false;
         self.detail_overlay = None;
         self.highlight_msg_id = None;
-        match self.state.select_index(ix) {
-            Ok(()) => {
-                self.state.clear_search();
-                self.state.clear_cache_results();
-                self.show_search_results = false;
-                self.message_scroll.scroll_to_bottom();
-            }
-            Err(e) => self.state.error = Some(e.to_string()),
-        }
+        self.state.clear_search();
+        self.state.clear_cache_results();
+        self.show_search_results = false;
+        let Some(bg) = self.bg_db() else {
+            self.state.error = Some("未打开数据库".into());
+            cx.notify();
+            return;
+        };
+        let limit = self.state.page_size;
+        let seq = self.next_nav_seq();
+        let session_for_task = session;
+        let task = cx.background_spawn(async move {
+            let db = bg.open()?;
+            let page = db.latest(&session_for_task, limit)?;
+            Ok::<_, CoreError>((session_for_task, page))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.nav_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok((session, page)) => {
+                        view.state.error = None;
+                        view.state.apply_selected_page(session, page);
+                        view.message_scroll.scroll_to_bottom();
+                    }
+                    Err(e) => view.state.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     fn jump_to_message_result(&mut self, msg_id: i64, timestamp: i64, cx: &mut Context<Self>) {
-        match self.state.jump_to_message_id(msg_id, timestamp) {
-            Ok(ix) => {
-                self.highlight_msg_id = self.state.messages.get(ix).map(|m| m.msg_id);
-                self.message_scroll
-                    .scroll_to_item(ix, ScrollStrategy::Center);
-            }
-            Err(e) => self.state.error = Some(e.to_string()),
-        }
+        let Some(session) = self.state.selected.clone() else {
+            self.state.error = Some("请先选择会话".into());
+            cx.notify();
+            return;
+        };
+        let Some(bg) = self.bg_db() else {
+            self.state.error = Some("未打开数据库".into());
+            cx.notify();
+            return;
+        };
+        let limit = self.state.page_size;
+        let seq = self.next_nav_seq();
+        let task = cx.background_spawn(async move {
+            let db = bg.open()?;
+            UiState::fetch_jump_page(&db, &session, msg_id, timestamp, limit)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.nav_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(target) => {
+                        let ix = view.state.apply_jump(msg_id, timestamp, target);
+                        view.highlight_msg_id = view.state.messages.get(ix).map(|m| m.msg_id);
+                        view.message_scroll
+                            .scroll_to_item(ix, ScrollStrategy::Center);
+                    }
+                    Err(e) => view.state.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1635,17 +1818,53 @@ impl ViewerApp {
         timestamp: i64,
         cx: &mut Context<Self>,
     ) {
-        match self
+        let target = self
             .state
-            .open_session_at_message(&table, chat_id, msg_id, timestamp)
-        {
-            Ok(ix) => {
-                self.highlight_msg_id = self.state.messages.get(ix).map(|m| m.msg_id);
-                self.message_scroll
-                    .scroll_to_item(ix, ScrollStrategy::Center);
-            }
-            Err(e) => self.state.error = Some(e.to_string()),
-        }
+            .all_sessions
+            .iter()
+            .find(|s| s.id.table == table && s.id.chat_id == chat_id)
+            .cloned();
+        let Some(session) = target else {
+            let msg = format!("未找到缓存结果对应的会话 {table}:{chat_id}");
+            self.state.error = Some(msg);
+            cx.notify();
+            return;
+        };
+        let Some(bg) = self.bg_db() else {
+            self.state.error = Some("未打开数据库".into());
+            cx.notify();
+            return;
+        };
+        let limit = self.state.page_size;
+        let seq = self.next_nav_seq();
+        let session_for_task = session.clone();
+        let task = cx.background_spawn(async move {
+            let db = bg.open()?;
+            let target =
+                UiState::fetch_jump_page(&db, &session_for_task, msg_id, timestamp, limit)?;
+            Ok::<_, CoreError>((session_for_task, target))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.nav_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok((session, target)) => {
+                        let ix = view
+                            .state
+                            .apply_open_at_message(session, msg_id, timestamp, target);
+                        view.highlight_msg_id = view.state.messages.get(ix).map(|m| m.msg_id);
+                        view.message_scroll
+                            .scroll_to_item(ix, ScrollStrategy::Center);
+                    }
+                    Err(e) => view.state.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

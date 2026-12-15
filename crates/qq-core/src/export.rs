@@ -76,13 +76,16 @@ fn mime_for_ext(name: &str) -> &'static str {
 
 fn file_uri(path: &str) -> String {
     let p = path.replace('\\', "/");
-    let mut out = String::from("file:///");
     let trimmed = p.trim_start_matches('/');
-    for c in trimmed.chars() {
-        if c == ' ' {
-            out.push_str("%20");
+    let mut out = String::from("file:///");
+    for &b in trimmed.as_bytes() {
+        let keep =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        if keep {
+            out.push(b as char);
         } else {
-            out.push(c);
+            out.push('%');
+            out.push_str(&format!("{:02X}", b));
         }
     }
     out
@@ -460,6 +463,15 @@ mod tests {
         assert_eq!(base64_encode(b"Man"), "TWFu");
         assert_eq!(base64_encode(b"Ma"), "TWE=");
         assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn file_uri_percent_encodes_reserved_and_non_ascii() {
+        assert_eq!(
+            file_uri("/home/u/Pic/a b%20?x#y/中.png"),
+            "file:///home/u/Pic/a%20b%2520%3Fx%23y/%E4%B8%AD.png"
+        );
+        assert_eq!(file_uri(r"C:\Users\x\a.png"), "file:///C:/Users/x/a.png");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection};
@@ -107,7 +108,7 @@ struct RawRow {
 pub struct NtDatabase {
     path: PathBuf,
     conn: Box<dyn ReadOnlyConn>,
-    pub aux: AuxData,
+    pub aux: Arc<AuxData>,
     pub hot_wal: Option<PathBuf>,
     pub self_uid: Option<String>,
     pub self_uin: Option<i64>,
@@ -212,6 +213,30 @@ impl NtDatabase {
         key: Option<&Passphrase>,
         ignore_hot_wal: bool,
     ) -> CoreResult<Self> {
+        Self::open_internal(path, key, ignore_hot_wal, None)
+    }
+
+    /// 打开一个共享已加载辅助数据/本机身份的后台只读连接。
+    ///
+    /// UI 的后台任务（搜索、缓存同步、翻页）用它避免每次重扫 `c2c_msg_table`
+    /// 推断本机身份、也避免重复解析 `profile_info.db` / `group_info.db`。
+    pub fn open_shared(
+        path: &Path,
+        key: Option<&Passphrase>,
+        ignore_hot_wal: bool,
+        aux: Arc<AuxData>,
+        self_uid: Option<String>,
+        self_uin: Option<i64>,
+    ) -> CoreResult<Self> {
+        Self::open_internal(path, key, ignore_hot_wal, Some((aux, self_uid, self_uin)))
+    }
+
+    fn open_internal(
+        path: &Path,
+        key: Option<&Passphrase>,
+        ignore_hot_wal: bool,
+        shared: Option<(Arc<AuxData>, Option<String>, Option<i64>)>,
+    ) -> CoreResult<Self> {
         if !path.is_file() {
             return Err(CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -236,8 +261,14 @@ impl NtDatabase {
                 "c2c_msg_table / group_msg_table".into(),
             ));
         }
-        let aux = AuxData::load_dir(path.parent().unwrap_or_else(|| Path::new(".")), key);
-        let (self_uid, self_uin) = detect_self_identity(conn.conn(), has_c2c);
+        let (aux, self_uid, self_uin) = match shared {
+            Some((aux, uid, uin)) => (aux, uid, uin),
+            None => {
+                let aux = AuxData::load_dir(path.parent().unwrap_or_else(|| Path::new(".")), key);
+                let (uid, uin) = detect_self_identity(conn.conn(), has_c2c);
+                (Arc::new(aux), uid, uin)
+            }
+        };
         let recent = load_recent(conn.conn());
         Ok(Self {
             path: path.to_path_buf(),
@@ -981,33 +1012,39 @@ impl NtDatabase {
         let is_c2c = session.id.table == "c2c_msg_table";
         let conn = self.conn.conn();
         // 先找该时间点附近的键值（只查索引列），再转成 keyset 分页
-        let sql = if is_c2c {
-            format!("SELECT [40050],[40001] FROM {table} WHERE [40027]=? AND [40050]<=? ORDER BY [40050] DESC,[40001] DESC LIMIT 1")
+        let cursor = if is_c2c {
+            let sql = format!("SELECT [40050],[40001] FROM {table} WHERE [40027]=? AND [40050]<=? ORDER BY [40050] DESC,[40001] DESC LIMIT 1");
+            conn.query_row(
+                &sql,
+                rusqlite::params![session.id.chat_id, timestamp],
+                |r| Ok((val_i64(row_val(r, 0)), val_i64(row_val(r, 1)))),
+            )
+            .ok()
+            .map(|(k, msg_id)| Cursor {
+                time: k,
+                seq: 0,
+                msg_id,
+            })
         } else {
-            format!("SELECT [40003],[40001] FROM {table} WHERE [40027]=? AND [40050]<=? ORDER BY [40003] DESC,[40001] DESC LIMIT 1")
-        };
-        let cursor = match conn.query_row(
-            &sql,
-            rusqlite::params![session.id.chat_id, timestamp],
-            |r| Ok((val_i64(row_val(r, 0)), val_i64(row_val(r, 1)))),
-        ) {
-            Ok((k, msg_id)) => {
-                let c = if is_c2c {
-                    Cursor {
-                        time: k,
-                        seq: 0,
-                        msg_id,
-                    }
-                } else {
-                    Cursor {
-                        time: 0,
-                        seq: k,
-                        msg_id,
-                    }
-                };
-                Some(c)
-            }
-            Err(_) => None,
+            // 群聊/数据线按会话序号排序，历史数据量大：优先用 (40027,40058) 日期桶索引
+            // 把扫描限制在目标当天，避免从最新一条一路倒扫到很久以前。
+            let pair = match group_cursor_by_bucket(conn, table, session.id.chat_id, timestamp) {
+                Ok(found) => found,
+                Err(()) => {
+                    let sql = format!("SELECT [40003],[40001] FROM {table} WHERE [40027]=? AND [40050]<=? ORDER BY [40003] DESC,[40001] DESC LIMIT 1");
+                    conn.query_row(
+                        &sql,
+                        rusqlite::params![session.id.chat_id, timestamp],
+                        |r| Ok((val_i64(row_val(r, 0)), val_i64(row_val(r, 1)))),
+                    )
+                    .ok()
+                }
+            };
+            pair.map(|(k, msg_id)| Cursor {
+                time: 0,
+                seq: k,
+                msg_id,
+            })
         };
         match cursor {
             Some(c) => {
@@ -1275,6 +1312,89 @@ impl NtDatabase {
         }
         self.search_session(session, filter, limit)
     }
+}
+
+/// 按 `[40058]` 日期桶索引定位 `[40050] <= timestamp` 的最新群消息键（`[40003]`,`[40001]`）。
+///
+/// 前置条件：`[40058]` 是该条消息本地日期桶（`<= [40050]`）。
+/// - `Err(())`：前提不满足（列缺失、该会话没有非空桶值、桶值异常为 0 等），
+///   由调用方回退到按 `[40003]` 倒序的原始查询；
+/// - `Ok(None)`：桶数据可用且确认目标时间之前没有消息（目标早于最早一条）；
+/// - `Ok(Some((seq, msg_id)))`：找到目标时间之前最新一条消息的键。
+fn group_cursor_by_bucket(
+    conn: &Connection,
+    table: &str,
+    chat_id: i64,
+    timestamp: i64,
+) -> Result<Option<(i64, i64)>, ()> {
+    // 该会话是否真有可用的日期桶值（列不存在 / 无数据都视为不可用）
+    let has_bucket_q =
+        format!("SELECT 1 FROM {table} WHERE [40027]=?1 AND [40058] IS NOT NULL LIMIT 1");
+    if conn
+        .query_row(&has_bucket_q, [chat_id], |r| r.get::<_, i64>(0))
+        .is_err()
+    {
+        return Err(());
+    }
+    let max_bucket_q =
+        format!("SELECT max([40058]) FROM {table} WHERE [40027]=?1 AND [40058] <= ?2");
+    let mut bucket: i64 = match conn.query_row(
+        max_bucket_q.as_str(),
+        rusqlite::params![chat_id, timestamp],
+        |r| r.get::<_, Option<i64>>(0),
+    ) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    if bucket <= 0 {
+        // 时间过小或桶值退化为 0（无日期区分能力），回退原始查询
+        return Err(());
+    }
+    // 注意：不能在这里写 ORDER BY [40003] DESC，否则查询规划器会改走
+    // (40027,40003) 索引从最新消息倒扫；不排序时等值条件 (40027,40058)
+    // 让规划器走日期桶索引，只读出目标当天的行，再在内存里取最大 (seq,msg_id)。
+    let day_q = format!(
+        "SELECT [40003],[40001] FROM {table} WHERE [40027]=?1 AND [40058]=?2 AND [40050]<=?3"
+    );
+    let prev_q = format!("SELECT max([40058]) FROM {table} WHERE [40027]=?1 AND [40058] < ?2");
+    // 正常情况下最多回退一天：目标时间恰好早于当天第一条消息时，取前一天最后一条。
+    for _ in 0..3 {
+        let mut stmt = match conn.prepare(&day_q) {
+            Ok(s) => s,
+            Err(_) => return Err(()),
+        };
+        let rows = match stmt.query_map(rusqlite::params![chat_id, bucket, timestamp], |r| {
+            Ok((val_i64(row_val(r, 0)), val_i64(row_val(r, 1))))
+        }) {
+            Ok(rows) => rows,
+            Err(_) => return Err(()),
+        };
+        let mut best: Option<(i64, i64)> = None;
+        for row in rows {
+            let key = match row {
+                Ok(k) => k,
+                Err(_) => return Err(()),
+            };
+            if best.map_or(true, |b| key > b) {
+                best = Some(key);
+            }
+        }
+        if let Some(v) = best {
+            return Ok(Some(v));
+        }
+        let prev = match conn.query_row(prev_q.as_str(), rusqlite::params![chat_id, bucket], |r| {
+            r.get::<_, Option<i64>>(0)
+        }) {
+            Ok(v) => v,
+            Err(_) => return Err(()),
+        };
+        match prev {
+            Some(p) if p > 0 && p < bucket => bucket = p,
+            _ => return Ok(None),
+        }
+    }
+    Err(())
 }
 
 fn detect_self_identity(conn: &Connection, has_c2c: bool) -> (Option<String>, Option<i64>) {
