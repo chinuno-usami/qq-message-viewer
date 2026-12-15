@@ -3,6 +3,7 @@ use std::ops::Deref;
 use std::path::Path;
 
 /// 密钥材料。Drop 时清零内存，禁止写入日志。
+#[derive(Clone)]
 pub struct Passphrase(Vec<u8>);
 
 impl Passphrase {

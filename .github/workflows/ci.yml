@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (core + CLI + GPUI viewer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang lld \
+            libsqlite3-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev \
+            libfontconfig1-dev libfreetype6-dev libwayland-dev libvulkan-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace (state/core/cli)
+        run: cargo test --workspace --locked
+
+      - name: Build GPUI viewer (release)
+        run: cargo build --release --locked -p qq-ui --features gpui
+
+      - name: Upload Linux viewer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qq-viewer-linux-x64
+          path: target/release/qq-viewer
+          if-no-files-found: error
+
+  windows:
+    name: Windows (core + CLI + GPUI viewer)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test workspace
+        run: cargo test --workspace --locked
+
+      - name: Build CLI
+        run: cargo build --release --locked -p qq-cli
+
+      - name: Build GPUI viewer
+        run: cargo build --release --locked -p qq-ui --features gpui
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: qq-viewer-windows-x64
+          path: |
+            target/release/qq-viewer.exe
+            target/release/qq-cli.exe
+          if-no-files-found: error

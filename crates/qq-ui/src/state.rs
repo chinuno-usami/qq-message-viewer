@@ -357,6 +357,49 @@ impl UiState {
         self.cache_results.clear();
     }
 
+    /// 设置/替换媒体索引，并重新填充当前消息与搜索结果的本地路径。
+    pub fn set_media_index(&mut self, idx: Option<MediaIndex>) {
+        self.media_index = idx;
+        if self.show_media {
+            self.apply_media_to_loaded();
+        }
+    }
+
+    /// 切换是否解析/显示媒体；重新应用索引以便首次加载时也生效。
+    pub fn set_show_media(&mut self, show: bool) {
+        self.show_media = show;
+        if show {
+            self.apply_media_to_loaded();
+        }
+    }
+
+    fn apply_media_to_loaded(&mut self) {
+        let Some(idx) = self.media_index.as_ref() else { return; };
+        for m in self.messages.iter_mut() {
+            apply_media_index(m, idx);
+        }
+        for m in self.search_results.iter_mut() {
+            apply_media_index(m, idx);
+        }
+    }
+
+    /// 从搜索缓存结果跳转到对应会话与时间点。
+    pub fn open_session_at_time(&mut self, table_name: &str, chat_id: i64, timestamp: i64) -> CoreResult<()> {
+        let target = self.all_sessions.iter().find(|s| {
+            s.id.table == table_name && s.id.chat_id == chat_id
+        }).cloned();
+        let Some(session) = target else {
+            let msg = format!("未找到缓存结果对应的会话 {table_name}:{chat_id}");
+            self.error = Some(msg.clone());
+            return Err(qq_core::error::CoreError::NotNtDatabase(msg));
+        };
+        let same = self.selected.as_ref().map(|s| same_session(s, &session)).unwrap_or(false);
+        if !same {
+            self.select_session(session)?;
+        }
+        self.jump_to_time(timestamp)
+    }
+
     pub fn refresh_stats(&mut self) -> Option<DbStats> {
         let stats = self.db.as_ref().map(|db| db.stats());
         self.stats = stats.clone();

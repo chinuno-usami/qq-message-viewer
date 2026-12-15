@@ -11,10 +11,20 @@
 
 ```powershell
 cargo build --release -p qq-cli
-cargo build --release -p qq-ui
+cargo build --release -p qq-ui --features gpui
 ```
 
-当前 GPUI 视图层尚未接入，`qq-ui` 目前是纯 Rust 状态层，可在 Windows 上直接构建/测试。
+GPUI 视图层已接入：`crates/qq-ui/src/app.rs` 为 Linux/Windows 共用实现，
+Windows 下使用同一命令构建桌面程序：
+
+```powershell
+cargo build --release -p qq-ui --features gpui
+```
+
+产物为 `target\release\qq-viewer.exe`（CLI 为 `qq-cli.exe`）。GitHub Actions 已配置
+Windows CI 编译验证（`.github/workflows/ci.yml`）。
+
+> 说明：密钥目前仅在内存中保存，尚未实现 Windows DPAPI 持久化与 NTQQ 进程内存提取。
 
 ## 2. 从 Linux 交叉编译到 Windows（MSVC）
 

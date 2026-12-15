@@ -4,7 +4,7 @@
 > 技术栈：Rust + GPUI（`gpui` / `gpui-component`）
 > 状态：v2.2 计划稿（数据源由旧版 `Msg3.0.db` 切换为 QQNT `nt_msg.db`，并内置数据库解密）；M0 样本勘察已完成，字段/解密/媒体结论见 `docs/schema-notes.md`
 >
-> **当前实现进度**：`qq-core` 已实现 M1 全部能力（纯 Rust SQLCipher4 页解密 + 1024 偏移只读 VFS、明文/加密统一只读访问、Protobuf wire/消息体解析、会话标题/方向、keyset 分页与坏页容错、媒体定位、统计/搜索/时间跳转、HTML/MHTML 导出、热 WAL 拒绝保护）；`qq-cli` 提供 `list-sessions` / `dump-session` / `stats` / `validate-key` / `search` / `segment-types` / `export-html` 等；`qq-ui` 已提供不依赖 GPUI 的 `UiState` 状态层（分页/搜索/时间跳转/筛选/导出/搜索缓存接入）及测试；已实现本地 FTS5 trigram 搜索缓存（增量/中断续传 + CLI `build-search-cache` / `search-cache`）；已完成 Windows 交叉编译依赖准备（`cfg(windows)` 使用 bundled SQLite，说明见 `docs/windows-build.md`，脚本 `scripts/build-windows-cross.sh`）。GPUI 视图层、Windows 打包与可选 key 内存提取待实现。
+> **当前实现进度**：`qq-core` 已实现 M1 全部能力（纯 Rust SQLCipher4 页解密 + 1024 偏移只读 VFS、明文/加密统一只读访问、Protobuf wire/消息体解析、会话标题/方向、keyset 分页与坏页容错、媒体定位、统计/搜索/时间跳转、HTML/MHTML 导出、热 WAL 拒绝保护）；`qq-cli` 提供 `list-sessions` / `dump-session` / `stats` / `validate-key` / `search` / `segment-types` / `export-html` 等；`qq-ui` 在 `UiState` 状态层之上已实现 Linux/Windows 共用 GPUI 桌面界面（`crates/qq-ui/src/app.rs`：文件选择/拖放打开加密或明文库、密钥弹窗、会话列表与筛选、虚拟化消息流、图片缩略图/放大、时间跳转、本会话搜索、搜索缓存同步与检索、HTML/MHTML 导出、后台线程加载）；已实现本地 FTS5 trigram 搜索缓存（增量/中断续传 + CLI `build-search-cache` / `search-cache`）；已完成 Windows 交叉编译依赖准备与 GitHub Actions Linux/Windows CI 编译（`.github/workflows/ci.yml`，Linux 说明见 `docs/linux-build.md`，Windows 见 `docs/windows-build.md`）。Windows 实机 UI 验证、DPAPI 密钥记忆、可选 key 内存提取与便携打包待实现。
 
 ---
 
@@ -344,20 +344,20 @@ enum Segment {
 
 ### M2：GPUI 最小可用界面（3–4 天）
 
-- [ ] gpui Windows 工程跑通（MSVC + D3D11；release 需 `fxc.exe`）
-- [ ] 打开原始加密库/明文库（文件选择/拖放）+ 首次密钥输入弹窗（校验、可选 DPAPI 记忆）+ 诊断提示
+- [ ] gpui Windows 工程跑通（MSVC + D3D11；release 需 `fxc.exe`；已配置 CI 编译验证）
+- [x] 打开原始加密库/明文库（文件选择/拖放）+ 首次密钥输入弹窗（校验、诊断提示；DPAPI 记忆待做）
 - [ ] 可选：从运行中的 NTQQ 进程内存提取 key（默认关闭，失败回退手动）
-- [ ] 会话列表 + 消息流虚拟化 + 后台加载
-- [ ] 文本/图片/表情/占位渲染
+- [x] 会话列表 + 消息流虚拟化 + 后台加载（Linux GPUI 视图已实现）
+- [x] 文本/图片/表情/占位渲染
 
 **验收**：会话切换流畅，中文显示正常。
 
 ### M3：富媒体与检索（3–4 天）
 
-- [ ] 图片缩略图/放大、表情映射、文件/语音/视频占位（播放可选）
-- [ ] 引用/转发/系统消息/多段消息渲染
-- [x] 本地搜索缓存索引（FTS5 trigram，支持增量同步与中断续传；CLI `build-search-cache`/`search-cache`，核心/状态层已接入，待 GPUI 接入）
-- [x] 时间跳转、发送者筛选、可选导出 HTML/MHTML（核心/CLI/UI 状态层已完成，待 GPUI 接入）
+- [x] 图片缩略图/放大、表情映射、文件/语音/视频占位（播放可选；表情以占位展示）
+- [x] 引用/转发/系统消息/多段消息渲染
+- [x] 本地搜索缓存索引（FTS5 trigram，支持增量同步与中断续传；CLI `build-search-cache`/`search-cache` 与 GPUI 顶部同步/缓存搜索已接入）
+- [x] 时间跳转、发送者筛选、可选导出 HTML/MHTML（核心/CLI/GPUI 均已接入）
 
 **验收**：真实样本中媒体正确匹配；搜索可用；坏消息降级显示。
 

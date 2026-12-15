@@ -3,17 +3,34 @@ name = "qq-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "UI 状态层（GPUI 视图层后续以 feature 门控接入）"
+description = "UI 状态层与 GPUI 桌面视图"
 
 [features]
-gpui = []
+default = []
+gpui = [
+    "dep:gpui",
+    "dep:gpui_platform",
+    "dep:gpui-component",
+    "dep:chrono",
+    "dep:rfd",
+]
 
 [dependencies]
 qq-core = { path = "../qq-core" }
 serde = { version = "1", features = ["derive"] }
+gpui = { version = "=0.3.0", optional = true }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "x11"], optional = true }
+gpui-component = { version = "=1.0.0", optional = true }
+chrono = { version = "0.4", optional = true }
+rfd = { version = "0.15", optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(not(windows))'.dev-dependencies]
 rusqlite = "0.32"
+
+[[bin]]
+name = "qq-viewer"
+path = "src/main.rs"
+required-features = ["gpui"]

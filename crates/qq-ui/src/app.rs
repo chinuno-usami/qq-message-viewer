@@ -1,0 +1,2450 @@
+//! GPUI 桌面界面（Linux/Windows 共用）。
+//!
+//! 状态层在 `UiState`，视图层只负责渲染与把用户操作转发给状态层。
+//! 重型操作（打开数据库、构建媒体索引、同步搜索缓存）在后台线程执行，
+//! 主线程只更新界面状态。
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use chrono::{Local, TimeZone};
+use gpui::prelude::{FluentBuilder as _, *};
+use gpui::{
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, ExternalPaths, FontWeight, IntoElement,
+    ObjectFit, Pixels, Render, ScrollStrategy, Size, Subscription, Window, WindowBounds,
+    WindowOptions, div, img, px, rgb, size, uniform_list,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{
+    Disableable as _, Root, Sizable as _, VirtualListScrollHandle, v_virtual_list,
+};
+use qq_core::error::{CoreError, CoreResult};
+use qq_core::key_provider::Passphrase;
+use qq_core::media::MediaIndex;
+use qq_core::model::{message_plain_text, segment_preview, Message, Segment, SessionKind};
+use qq_core::nt_db::{NtDatabase, SearchFilter};
+use qq_core::nt_sqlcipher::is_plain_sqlite;
+use qq_core::search_cache::{
+    CacheBuildOptions, CacheSearchFilter, CacheBuildStats, SearchCache,
+};
+
+use crate::state::UiState;
+use crate::theme;
+
+#[derive(Clone, Default)]
+struct StartupArgs {
+    db: Option<PathBuf>,
+    key: Option<String>,
+    key_file: Option<PathBuf>,
+    nt_data: Option<PathBuf>,
+    help: bool,
+}
+
+impl StartupArgs {
+    fn parse(args: &[String]) -> Self {
+        let mut out = StartupArgs::default();
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
+            let take = |i: &mut usize| -> Option<String> {
+                *i += 1;
+                args.get(*i).cloned()
+            };
+            match a.as_str() {
+                "--db" => out.db = take(&mut i).map(PathBuf::from),
+                "--key" => out.key = take(&mut i),
+                "--key-file" => out.key_file = take(&mut i).map(PathBuf::from),
+                "--nt-data" => out.nt_data = take(&mut i).map(PathBuf::from),
+                "--help" | "-h" => out.help = true,
+                _ if !a.starts_with('-') && out.db.is_none() => out.db = Some(PathBuf::from(a)),
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+fn usage() -> &'static str {
+    "qq-viewer — QQNT 聊天记录只读查看器
+
+用法:
+  qq-viewer [--db <nt_msg.db>] [--key <hex或文本>] [--key-file <.ntqq_key>] [--nt-data <目录>]
+
+不传 --db 时可在界面中点击“打开数据库”或直接拖入文件。
+加密库默认尝试同目录 .ntqq_key，失败会弹出密钥输入框。"
+}
+
+pub fn run() {
+    let startup = StartupArgs::parse(&std::env::args().skip(1).collect::<Vec<_>>());
+    if startup.help {
+        println!("{}", usage());
+        return;
+    }
+    gpui_platform::application().run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        gpui_component::set_locale("zh-CN");
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let startup_for_window = startup.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(960.), px(620.))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| ViewerApp::new(window, cx, startup_for_window.clone()));
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+
+fn ui_font() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Microsoft YaHei"
+    } else {
+        "Noto Sans CJK SC"
+    }
+}
+
+fn fmt_timestamp(ts: i64) -> String {
+    if ts <= 0 {
+        return "-".into();
+    }
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+fn fmt_time_short(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| {
+            let now = Local::now();
+            if dt.date_naive() == now.date_naive() {
+                dt.format("%H:%M").to_string()
+            } else if dt.format("%Y").to_string() == now.format("%Y").to_string() {
+                dt.format("%m-%d %H:%M").to_string()
+            } else {
+                dt.format("%Y-%m-%d").to_string()
+            }
+        })
+        .unwrap_or_else(|| ts.to_string())
+}
+
+fn fmt_date_bucket(ts: i64) -> String {
+    if ts <= 0 {
+        return "未知日期".into();
+    }
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| dt.format("%Y 年 %m 月 %d 日").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+fn human_size(n: i64) -> String {
+    if n < 1024 {
+        return format!("{} B", n);
+    }
+    let kb = n as f64 / 1024.0;
+    if kb < 1024.0 {
+        return format!("{:.1} KB", kb);
+    }
+    let mb = kb / 1024.0;
+    if mb < 1024.0 {
+        return format!("{:.1} MB", mb);
+    }
+    format!("{:.2} GB", mb / 1024.0)
+}
+
+fn kind_label(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::C2c => "私聊",
+        SessionKind::Group => "群聊",
+        SessionKind::Dataline => "数据线",
+        SessionKind::Unknown => "其他",
+    }
+}
+
+fn cache_path_for(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("viewer-cache.sqlite")
+}
+
+fn infer_nt_data(db_path: &Path) -> Option<PathBuf> {
+    let dir = db_path.parent()?;
+    for name in ["nt_data", "nt_data/nt_data"] {
+        let p = dir.join(name);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn parse_timestamp_input(text: &str) -> Option<i64> {
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        return s.parse::<i64>().ok();
+    }
+    let formats = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+    ];
+    for fmt in formats {
+        if fmt.contains("%H") {
+            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+                if let Some(dt) = Local.from_local_datetime(&ndt).single() {
+                    return Some(dt.timestamp());
+                }
+            }
+        } else if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, fmt) {
+            let ndt = nd.and_hms_opt(0, 0, 0)?;
+            if let Some(dt) = Local.from_local_datetime(&ndt).single() {
+                return Some(dt.timestamp());
+            }
+        }
+    }
+    None
+}
+
+fn estimated_text_height(text: &str, chars_per_line: usize, line_h: f32) -> f32 {
+    let mut lines = 0usize;
+    for line in text.split('\n') {
+        lines += (line.chars().count().max(1) + chars_per_line - 1) / chars_per_line;
+    }
+    lines.max(1) as f32 * line_h + 10.0
+}
+
+fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) -> Pixels {
+    let mut h = 18.0; // 消息行内边距
+    if day_change {
+        h += 28.0;
+    }
+    h += 22.0; // 发送者/时间行
+    let mut seg_h = 0.0f32;
+    for seg in &msg.segments {
+        let part = match seg {
+            Segment::Text { text, .. } => estimated_text_height(text, 32, 19.0),
+            Segment::RichText { text } => estimated_text_height(text, 32, 19.0),
+            Segment::Image { local_path, width, height, .. } => {
+                let exists = show_media
+                    && local_path
+                        .as_deref()
+                        .map(|p| Path::new(p).is_file())
+                        .unwrap_or(false);
+                if exists {
+                    154.0
+                } else {
+                    let _ = (width, height);
+                    44.0
+                }
+            }
+            Segment::Reply { summary, inner, .. } => {
+                let text = if summary.is_empty() {
+                    inner.iter().map(segment_preview).collect::<Vec<_>>().join(" ")
+                } else {
+                    summary.clone()
+                };
+                estimated_text_height(&text, 30, 17.0) + 34.0
+            }
+            Segment::GrayTip { text } => estimated_text_height(text, 40, 17.0) + 8.0,
+            Segment::Forward { .. } => 56.0,
+            Segment::Ark { .. } => 52.0,
+            Segment::Unknown { .. } | Segment::Corrupted { .. } => 40.0,
+            _ => 42.0,
+        };
+        seg_h += part + 6.0;
+    }
+    if seg_h <= 0.0 {
+        seg_h = 28.0;
+    }
+    h += seg_h;
+    h = h.max(58.0);
+    px(h)
+}
+
+pub struct ViewerApp {
+    state: UiState,
+    session_filter_input: Entity<InputState>,
+    search_input: Entity<InputState>,
+    sender_input: Entity<InputState>,
+    jump_input: Entity<InputState>,
+    key_input: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+
+    current_db_path: Option<PathBuf>,
+    current_nt_data: Option<PathBuf>,
+    passphrase: Option<Passphrase>,
+    pending_key_path: Option<PathBuf>,
+    pending_key_nt_data: Option<PathBuf>,
+
+    show_key_dialog: bool,
+    key_dialog_error: Option<String>,
+    confirm_key_requested: bool,
+    loading_text: Option<String>,
+    cache_syncing: bool,
+    cache_path: Option<PathBuf>,
+    preview_image: Option<PathBuf>,
+    message_scroll: VirtualListScrollHandle,
+    show_search_results: bool,
+}
+
+impl ViewerApp {
+    fn new(window: &mut Window, cx: &mut Context<Self>, startup: StartupArgs) -> Self {
+        window.set_window_title("QQ 聊天记录查看器");
+
+        let session_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("筛选会话（标题 / QQ / UID）")
+        });
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入关键词…")
+        });
+        let sender_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("发送者 UID / QQ（可选）")
+        });
+        let jump_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("时间：YYYY-MM-DD HH:MM 或 Unix 秒")
+        });
+        let key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("32 位十六进制密钥或文本密钥")
+                .masked(true)
+        });
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(
+            &session_filter_input,
+            |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = this.session_filter_input.read(cx).value().to_string();
+                    this.state.set_session_filter(&text);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &search_input,
+            |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.on_search_current_impl(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &jump_input,
+            |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.on_jump_time_impl(cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &key_input,
+            |this: &mut Self, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_key_requested = true;
+                    cx.notify();
+                }
+            },
+        ));
+
+        let mut app = Self {
+            state: UiState::new(),
+            session_filter_input,
+            search_input,
+            sender_input,
+            jump_input,
+            key_input,
+            _subscriptions: subscriptions,
+            current_db_path: None,
+            current_nt_data: None,
+            passphrase: None,
+            pending_key_path: None,
+            pending_key_nt_data: None,
+            show_key_dialog: false,
+            key_dialog_error: None,
+            confirm_key_requested: false,
+            loading_text: None,
+            cache_syncing: false,
+            cache_path: None,
+            preview_image: None,
+            message_scroll: VirtualListScrollHandle::new(),
+            show_search_results: false,
+        };
+
+        if let Some(db) = startup.db.clone() {
+            let mut key_text = startup.key.clone();
+            if key_text.is_none() {
+                if let Some(path) = startup.key_file.as_ref() {
+                    match std::fs::read_to_string(path) {
+                        Ok(text) => key_text = Some(text),
+                        Err(e) => {
+                            app.state.error = Some(format!("读取密钥文件失败: {e}"));
+                        }
+                    }
+                }
+            }
+            let nt_data = startup.nt_data.clone().or_else(|| infer_nt_data(&db));
+            app.open_database(db, key_text, nt_data, window, cx);
+        } else if let Some(dir) = startup.nt_data.clone() {
+            app.current_nt_data = Some(dir.clone());
+            app.start_media_dir(dir, cx);
+        }
+
+        app
+    }
+
+    fn open_database(
+        &mut self,
+        path: PathBuf,
+        key_text: Option<String>,
+        nt_data: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_file() {
+            self.state.error = Some(format!("数据库不存在: {}", path.display()));
+            self.state.status = "打开失败".into();
+            cx.notify();
+            return;
+        }
+        self.state.error = None;
+        self.current_db_path = Some(path.clone());
+        self.current_nt_data = nt_data.clone();
+
+        if is_plain_sqlite(&path) {
+            self.start_open(path, None, nt_data, cx);
+            return;
+        }
+
+        let mut key_string = key_text;
+        if key_string.is_none() {
+            // 与 CLI 一致：优先尝试数据库同目录 / 当前目录的 .ntqq_key
+            let mut candidates = Vec::new();
+            if let Some(dir) = path.parent() {
+                candidates.push(dir.join(".ntqq_key"));
+            }
+            candidates.push(PathBuf::from(".ntqq_key"));
+            for c in candidates {
+                if c.is_file() {
+                    if let Ok(s) = std::fs::read_to_string(&c) {
+                        let trimmed = s.trim().to_string();
+                        if !trimmed.is_empty() {
+                            key_string = Some(trimmed);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(text) = key_string {
+            match Passphrase::from_input(&text) {
+                Ok(key) => self.start_open(path, Some(key), nt_data, cx),
+                Err(e) => {
+                    self.state.error = Some(e.to_string());
+                    self.open_key_dialog(path, nt_data, Some(e.to_string()), window, cx);
+                }
+            }
+        } else {
+            self.open_key_dialog(path, nt_data, None, window, cx);
+        }
+    }
+
+    fn open_key_dialog(
+        &mut self,
+        path: PathBuf,
+        nt_data: Option<PathBuf>,
+        error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_key_path = Some(path);
+        self.pending_key_nt_data = nt_data;
+        self.key_dialog_error = error;
+        self.show_key_dialog = true;
+        self.key_input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    fn start_open(
+        &mut self,
+        path: PathBuf,
+        key: Option<Passphrase>,
+        nt_data: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_key_dialog = false;
+        self.key_dialog_error = None;
+        self.state.error = None;
+        self.loading_text = Some("正在打开数据库并构建索引…".into());
+        self.state.status = format!("正在打开 {} …", path.display());
+        self.current_db_path = Some(path.clone());
+        self.current_nt_data = nt_data.clone();
+        self.passphrase = key.clone();
+        self.preview_image = None;
+        self.show_search_results = false;
+
+        let key_for_task = key;
+        let nt_data_for_task = nt_data;
+        let task = cx.background_spawn(async move {
+            UiState::open(&path, key_for_task.as_ref(), nt_data_for_task.as_deref())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result: CoreResult<UiState> = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.loading_text = None;
+                match result {
+                    Ok(mut state) => {
+                        // 尝试打开同目录已有的搜索缓存（不阻止打开）
+                        if let Some(db_path) = view.current_db_path.as_ref() {
+                            let cpath = cache_path_for(db_path);
+                            if cpath.is_file() {
+                                if state.open_search_cache(&cpath).is_ok() {
+                                    view.cache_path = Some(cpath);
+                                }
+                            }
+                        }
+                        view.state = state;
+                        view.message_scroll.scroll_to_bottom();
+                        view.state.status = format!(
+                            "已打开 {}（{} 个会话）",
+                            view.current_db_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                            view.state.all_sessions.len()
+                        );
+                    }
+                    Err(e) => {
+                        let is_key_error =
+                            matches!(e, CoreError::MissingKey { .. } | CoreError::WrongKey(_));
+                        view.state.error = Some(e.to_string());
+                        view.state.status = "打开失败".into();
+                        if is_key_error {
+                            let path = view
+                                .pending_key_path
+                                .clone()
+                                .or_else(|| view.current_db_path.clone());
+                            let nt_data = view
+                                .pending_key_nt_data
+                                .clone()
+                                .or_else(|| view.current_nt_data.clone());
+                            view.pending_key_path = path;
+                            view.pending_key_nt_data = nt_data;
+                            view.show_key_dialog = true;
+                            view.key_dialog_error = Some(e.to_string());
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.key_input.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.key_dialog_error = Some("密钥不能为空".into());
+            return;
+        }
+        let key = match Passphrase::from_input(&text) {
+            Ok(k) => k,
+            Err(e) => {
+                self.key_dialog_error = Some(e.to_string());
+                return;
+            }
+        };
+        // 清空输入框中的明文（Passphrase 负责内存清零）
+        self.key_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        let Some(path) = self.pending_key_path.clone() else {
+            self.key_dialog_error = Some("没有待打开的数据库".into());
+            return;
+        };
+        let nt_data = self.pending_key_nt_data.clone();
+        self.start_open(path, Some(key), nt_data, cx);
+    }
+
+    fn start_media_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !dir.is_dir() {
+            self.state.error = Some(format!("媒体目录不存在: {}", dir.display()));
+            cx.notify();
+            return;
+        }
+        self.current_nt_data = Some(dir.clone());
+        self.loading_text = Some("正在索引媒体目录…".into());
+        self.state.error = None;
+        let task = cx.background_spawn(async move { MediaIndex::build(&dir) });
+        cx.spawn(async move |this, cx| {
+            let idx = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.loading_text = None;
+                let count = idx.is_empty();
+                view.state.set_media_index(Some(idx));
+                view.state.status = if count {
+                    "媒体目录中没有找到可索引文件（已保留占位）".into()
+                } else {
+                    format!(
+                        "媒体索引已更新（{}）",
+                        view.current_nt_data
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    )
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_open_db(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择 nt_msg.db（加密或明文均可）")
+            .add_filter("QQ 数据库", &["db", "sqlite", "sqlite3"])
+            .pick_file();
+        if let Some(path) = picked {
+            let nt_data = self
+                .current_nt_data
+                .clone()
+                .or_else(|| infer_nt_data(&path));
+            self.open_database(path, None, nt_data, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_media_dir(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择 QQ 的 nt_data 目录")
+            .pick_folder();
+        if let Some(dir) = picked {
+            self.start_media_dir(dir, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_toggle_media(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.state.show_media;
+        self.state.set_show_media(next);
+        self.state.status = if next {
+            "已显示媒体".into()
+        } else {
+            "已隐藏媒体（仅显示占位卡片）".into()
+        };
+        cx.notify();
+    }
+
+    fn on_key_file_pick(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择 .ntqq_key 文件")
+            .pick_file();
+        if let Some(path) = picked {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let text = text.trim().to_string();
+                    self.key_input
+                        .update(cx, |state, cx| state.set_value(text, window, cx));
+                    self.key_input.update(cx, |state, cx| state.focus(window, cx));
+                    self.key_dialog_error = None;
+                }
+                Err(e) => {
+                    self.key_dialog_error = Some(format!("读取密钥文件失败: {e}"));
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_key_cancel(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.show_key_dialog = false;
+        self.key_dialog_error = None;
+        self.state.status = "已取消打开".into();
+        cx.notify();
+    }
+
+    fn on_key_confirm(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_key(window, cx);
+        cx.notify();
+    }
+
+    fn sender_filter_values(&self, cx: &App) -> (Option<String>, Option<i64>) {
+        let sender = self.sender_input.read(cx).value().trim().to_string();
+        if sender.is_empty() {
+            return (None, None);
+        }
+        if sender.chars().all(|c| c.is_ascii_digit()) {
+            if let Ok(qq) = sender.parse::<i64>() {
+                return (None, Some(qq));
+            }
+        }
+        (Some(sender), None)
+    }
+
+    fn on_search_current(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.on_search_current_impl(cx);
+        cx.notify();
+    }
+
+    fn on_search_current_impl(&mut self, cx: &mut Context<Self>) {
+        let keyword = self.search_input.read(cx).value().trim().to_string();
+        let (sender_uid, sender_qq) = self.sender_filter_values(cx);
+        if keyword.is_empty() && sender_uid.is_none() && sender_qq.is_none() {
+            self.state.error = Some("请输入搜索关键词或发送者筛选条件".into());
+            self.state.status = "搜索条件为空".into();
+            return;
+        }
+        self.state.error = None;
+        self.state.clear_search();
+        self.state.clear_cache_results();
+        let filter = SearchFilter {
+            keyword: if keyword.is_empty() { None } else { Some(keyword) },
+            sender_uid,
+            sender_qq,
+            min_time: None,
+            max_time: None,
+        };
+        match self.state.search_current_with(&filter, 300) {
+            Ok(_) => {
+                self.show_search_results = true;
+            }
+            Err(e) => {
+                self.state.error = Some(e.to_string());
+                self.state.status = "搜索失败".into();
+            }
+        }
+    }
+
+    fn on_search_cache(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let keyword = self.search_input.read(cx).value().trim().to_string();
+        if keyword.is_empty() {
+            self.state.error = Some("缓存搜索需要输入关键词".into());
+            return;
+        }
+        if self.state.search_cache.is_none() {
+            if let Some(cpath) = self.cache_path.clone() {
+                if let Err(e) = self.state.open_search_cache(&cpath) {
+                    self.state.error = Some(e.to_string());
+                    cx.notify();
+                    return;
+                }
+            } else if let Some(db_path) = self.current_db_path.clone() {
+                let cpath = cache_path_for(&db_path);
+                if cpath.is_file() {
+                    if let Err(e) = self.state.open_search_cache(&cpath) {
+                        self.state.error = Some(e.to_string());
+                        cx.notify();
+                        return;
+                    }
+                    self.cache_path = Some(cpath);
+                }
+            }
+        }
+        if self.state.search_cache.is_none() {
+            self.state.error = Some("尚未同步搜索缓存，请先点击“同步缓存”".into());
+            cx.notify();
+            return;
+        }
+        let (sender_uid, sender_qq) = self.sender_filter_values(cx);
+        let filter = CacheSearchFilter {
+            sender_uid,
+            sender_qq,
+            ..Default::default()
+        };
+        self.state.search_query = keyword.clone();
+        self.state.search_results.clear();
+        match self.state.search_cached(&keyword, &filter, 300) {
+            Ok(_) => {
+                self.show_search_results = true;
+                self.state.error = None;
+            }
+            Err(e) => {
+                self.state.error = Some(e.to_string());
+                self.state.status = "缓存搜索失败".into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_clear_search(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.clear_search();
+        self.state.clear_cache_results();
+        self.search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.show_search_results = false;
+        self.state.status = "已清除搜索".into();
+        cx.notify();
+    }
+
+    fn on_jump_time(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.on_jump_time_impl(cx);
+        cx.notify();
+    }
+
+    fn on_jump_time_impl(&mut self, cx: &mut Context<Self>) {
+        let text = self.jump_input.read(cx).value().to_string();
+        let Some(ts) = parse_timestamp_input(&text) else {
+            self.state.error = Some("时间格式无效，请输入 Unix 秒或 2026-12-15 20:30".into());
+            return;
+        };
+        if self.state.selected.is_none() {
+            self.state.error = Some("请先选择会话".into());
+            return;
+        }
+        self.state.error = None;
+        match self.state.jump_to_time(ts) {
+            Ok(()) => {
+                self.message_scroll
+                    .scroll_to_item(0, ScrollStrategy::Top);
+                self.show_search_results = false;
+            }
+            Err(e) => {
+                self.state.error = Some(e.to_string());
+            }
+        }
+    }
+
+    fn on_load_older(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.load_older() {
+            Ok(0) => {}
+            Ok(_) => {
+                self.message_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            }
+            Err(e) => self.state.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn on_load_newer(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.load_newer() {
+            Ok(n) if n > 0 => self.message_scroll.scroll_to_bottom(),
+            Ok(_) => {}
+            Err(e) => self.state.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn on_sync_cache(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.cache_syncing {
+            return;
+        }
+        let Some(db_path) = self.current_db_path.clone() else {
+            self.state.error = Some("请先打开数据库".into());
+            cx.notify();
+            return;
+        };
+        let cache_path = self
+            .cache_path
+            .clone()
+            .unwrap_or_else(|| cache_path_for(&db_path));
+        self.cache_path = Some(cache_path.clone());
+        self.cache_syncing = true;
+        self.state.error = None;
+        self.state.status = "正在增量同步搜索缓存（单次最多约 20 个会话 / 5 万条消息）…".into();
+
+        let key = self.passphrase.clone();
+        let options = CacheBuildOptions {
+            max_messages: Some(50_000),
+            max_sessions: Some(20),
+            page_size: 512,
+        };
+        let task = cx.background_spawn(async move {
+            let db = NtDatabase::open(&db_path, key.as_ref())?;
+            let mut cache = SearchCache::open(&cache_path)?;
+            cache.sync_db(&db, &options)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let result: CoreResult<CacheBuildStats> = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.cache_syncing = false;
+                match result {
+                    Ok(stats) => {
+                        let open_res = view
+                            .cache_path
+                            .as_ref()
+                            .map(|p| view.state.open_search_cache(p))
+                            .transpose();
+                        match open_res {
+                            Ok(_) => {
+                                let suffix = if stats.truncated {
+                                    "（已截断，可再次点击继续增量同步）"
+                                } else {
+                                    ""
+                                };
+                                view.state.status = format!(
+                                    "搜索缓存同步：处理 {} 个会话，新增 {} 条消息，损坏会话 {}{}",
+                                    stats.sessions_processed,
+                                    stats.messages_added,
+                                    stats.damaged_sessions,
+                                    suffix
+                                );
+                                view.state.error = None;
+                            }
+                            Err(e) => {
+                                view.state.error = Some(e.to_string());
+                                view.state.status = "打开搜索缓存失败".into();
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        view.state.error = Some(e.to_string());
+                        view.state.status = "搜索缓存同步失败".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_export_html(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.export_impl(false, cx);
+        cx.notify();
+    }
+
+    fn on_export_mhtml(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.export_impl(true, cx);
+        cx.notify();
+    }
+
+    fn export_impl(&mut self, mhtml: bool, cx: &mut Context<Self>) {
+        let Some(session) = self.state.selected.clone() else {
+            self.state.error = Some("请先选择会话".into());
+            return;
+        };
+        if self.state.messages.is_empty() {
+            self.state.error = Some("当前会话没有可导出的消息".into());
+            return;
+        }
+        let ext = if mhtml { "mhtml" } else { "html" };
+        let default_name = format!(
+            "{}_{}.{}",
+            session.title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_"),
+            session.id.chat_id,
+            ext
+        );
+        let picked = rfd::FileDialog::new()
+            .set_title(if mhtml {
+                "导出 MHTML（含内嵌图片）"
+            } else {
+                "导出 HTML"
+            })
+            .set_file_name(&default_name)
+            .save_file();
+        let Some(path) = picked else { return };
+        match self.state.export_html(&path, mhtml) {
+            Ok(()) => {
+                self.state.error = None;
+                self.state.status = format!(
+                    "已导出 {} 条消息到 {}",
+                    self.state.messages.len(),
+                    path.display()
+                );
+            }
+            Err(e) => {
+                self.state.error = Some(e.to_string());
+                self.state.status = "导出失败".into();
+            }
+        }
+        let _ = cx;
+    }
+
+    fn on_dropped_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = paths.paths();
+        if list.is_empty() {
+            return;
+        }
+        for p in list {
+            if p.is_dir() {
+                self.start_media_dir(p.clone(), cx);
+                cx.notify();
+                return;
+            }
+            if p.is_file() {
+                let nt_data = self.current_nt_data.clone().or_else(|| infer_nt_data(p));
+                self.open_database(p.clone(), None, nt_data, window, cx);
+                cx.notify();
+                return;
+            }
+        }
+    }
+
+    fn select_session_index(&mut self, ix: usize, cx: &mut Context<Self>) {
+        match self.state.select_index(ix) {
+            Ok(()) => {
+                self.state.clear_search();
+                self.state.clear_cache_results();
+                self.show_search_results = false;
+                self.message_scroll.scroll_to_bottom();
+            }
+            Err(e) => self.state.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn jump_to_message_result(&mut self, timestamp: i64, cx: &mut Context<Self>) {
+        match self.state.jump_to_time(timestamp) {
+            Ok(()) => {
+                self.message_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                self.show_search_results = false;
+            }
+            Err(e) => self.state.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn jump_to_cached_result(
+        &mut self,
+        table: String,
+        chat_id: i64,
+        timestamp: i64,
+        cx: &mut Context<Self>,
+    ) {
+        match self.state.open_session_at_time(&table, chat_id, timestamp) {
+            Ok(()) => {
+                self.message_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                self.show_search_results = false;
+            }
+            Err(e) => self.state.error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let db_label = self
+            .current_db_path
+            .as_ref()
+            .map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string()))
+            .unwrap_or_else(|| "未打开数据库".into());
+        let media_label = self
+            .current_nt_data
+            .as_ref()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "未选择媒体目录".into());
+
+        let mut row = div()
+            .w_full()
+            .h(px(54.))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .bg(rgb(theme::TOPBAR))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER));
+
+        row = row
+            .child(
+                div()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT))
+                    .child("QQ 聊天记录"),
+            )
+            .child(
+                div()
+                    .max_w(px(190.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!("库: {}", db_label)),
+            )
+            .child(
+                div()
+                    .max_w(px(140.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!("媒体: {}", media_label)),
+            )
+            .child(
+                Button::new("open-db")
+                    .small()
+                    .primary()
+                    .label("打开数据库")
+                    .on_click(cx.listener(Self::on_open_db)),
+            )
+            .child(
+                Button::new("media-dir")
+                    .small()
+                    .label("媒体目录")
+                    .on_click(cx.listener(Self::on_media_dir)),
+            )
+            .child(
+                Button::new("toggle-media")
+                    .small()
+                    .label(if self.state.show_media { "隐藏媒体" } else { "显示媒体" })
+                    .on_click(cx.listener(Self::on_toggle_media)),
+            )
+            .child(
+                Button::new("sync-cache")
+                    .small()
+                    .label(if self.cache_syncing { "同步中…" } else { "同步缓存" })
+                    .disabled(self.cache_syncing || self.current_db_path.is_none())
+                    .on_click(cx.listener(Self::on_sync_cache)),
+            )
+            .child(
+                Button::new("export-html")
+                    .small()
+                    .label("导出 HTML")
+                    .disabled(self.state.selected.is_none())
+                    .on_click(cx.listener(Self::on_export_html)),
+            )
+            .child(
+                Button::new("export-mhtml")
+                    .small()
+                    .label("导出 MHTML")
+                    .disabled(self.state.selected.is_none())
+                    .on_click(cx.listener(Self::on_export_mhtml)),
+            );
+
+        if let Some(text) = self.loading_text.clone() {
+            row = row.child(
+                div()
+                    .ml_auto()
+                    .text_xs()
+                    .text_color(rgb(theme::ACCENT))
+                    .child(text),
+            );
+        } else {
+            let status_text = self
+                .state
+                .error
+                .clone()
+                .or_else(|| if self.state.status.is_empty() { None } else { Some(self.state.status.clone()) });
+            if let Some(text) = status_text {
+                let color = if self.state.error.is_some() {
+                    theme::DANGER
+                } else {
+                    theme::MUTED
+                };
+                row = row.child(
+                    div()
+                        .ml_auto()
+                        .max_w(px(360.))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(text),
+                );
+            }
+        }
+        let _ = window;
+        row.into_any_element()
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let kind_filter = self.state.kind_filter;
+        let mut header = div().flex().flex_row().items_center().gap_1();
+        for (id, label, value) in [
+            ("kind-all", "全部", None),
+            ("kind-c2c", "私聊", Some(SessionKind::C2c)),
+            ("kind-group", "群聊", Some(SessionKind::Group)),
+            ("kind-data", "数据线", Some(SessionKind::Dataline)),
+        ] {
+            let active = kind_filter == value;
+            let mut b = Button::new(id).small().label(label);
+            b = if active { b.primary() } else { b.ghost() };
+            let value_for_click = value;
+            header = header.child(
+                b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.state.set_kind_filter(value_for_click);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let filter_input = Input::new(&self.session_filter_input).small();
+        let count = self.state.sessions.len();
+        let selected_index = self.state.selected.as_ref().and_then(|sel| {
+            self.state
+                .sessions
+                .iter()
+                .position(|s| UiState::session_key(s) == UiState::session_key(sel))
+        });
+        let kind_badge = format!("{} 个会话", count);
+
+        let list = uniform_list(
+            "session-list",
+            count,
+            cx.processor(move |this: &mut Self, range, _window, cx| {
+                let mut items = Vec::new();
+                for ix in range {
+                    let Some(session) = this.state.sessions.get(ix).cloned() else {
+                        continue;
+                    };
+                    let selected = selected_index == Some(ix) || {
+                        this.state
+                            .selected
+                            .as_ref()
+                            .map(|s| UiState::session_key(s) == UiState::session_key(&session))
+                            .unwrap_or(false)
+                    };
+                    let title = session.title.clone();
+                    let time = fmt_time_short(session.last_msg_time);
+                    let meta = format!(
+                        "{} · {} 条{}",
+                        kind_label(session.kind),
+                        session.msg_count,
+                        if session.damaged { " · 有损坏页" } else { "" }
+                    );
+                    let row = div()
+                        .id(("session-row", ix))
+                        .w_full()
+                        .h(px(68.))
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(rgb(theme::BORDER))
+                        .bg(if selected {
+                            rgb(theme::SELECTED)
+                        } else {
+                            rgb(theme::SURFACE)
+                        })
+                        .hover(|this| this.bg(rgb(theme::HOVER)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_session_index(ix, cx);
+                        }))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme::TEXT))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(rgb(theme::SUBTLE))
+                                        .child(time),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .child(meta),
+                        );
+                    items.push(row);
+                }
+                items
+            }),
+        )
+        .h_full();
+
+        div()
+            .w(px(290.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::SURFACE))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("会话列表"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child(kind_badge),
+                            ),
+                    )
+                    .child(header)
+                    .child(filter_input),
+            )
+            .child(div().flex_1().min_h(px(0.))).child(list)
+            .into_any_element()
+    }
+
+    fn render_message_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(msg) = self.state.messages.get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let day_change = ix == 0
+            || self
+                .state
+                .messages
+                .get(ix.saturating_sub(1))
+                .map(|prev| prev.date_bucket != msg.date_bucket)
+                .unwrap_or(true);
+        let show_media = self.state.show_media;
+        let height = estimate_message_height(&msg, show_media, day_change);
+        let is_system = msg.sender_uid.is_empty() && !msg.is_self;
+        let who = if msg.is_self {
+            "我".to_string()
+        } else if !msg.sender_card.is_empty() {
+            msg.sender_card.clone()
+        } else if !msg.sender_name.is_empty() {
+            msg.sender_name.clone()
+        } else if msg.sender_qq != 0 {
+            msg.sender_qq.to_string()
+        } else if !msg.sender_uid.is_empty() {
+            msg.sender_uid.clone()
+        } else {
+            "系统".to_string()
+        };
+        let time = fmt_timestamp(msg.time);
+
+        let mut row = div()
+            .id(format!("msg-row-{}", msg.msg_id))
+            .w_full()
+            .h(height)
+            .overflow_hidden()
+            .px_4()
+            .pt(px(4.))
+            .flex()
+            .flex_col();
+
+        if day_change {
+            row = row.child(
+                div()
+                    .w_full()
+                    .h(px(24.))
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(theme::CARD))
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(fmt_date_bucket(msg.date_bucket)),
+                    ),
+            );
+        }
+
+        let mut bubble = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded_lg()
+            .border_1()
+            .p_3()
+            .max_w(px(720.))
+            .text_color(rgb(theme::TEXT));
+
+        if is_system {
+            bubble = bubble
+                .bg(rgb(theme::CARD))
+                .border_color(rgb(theme::BORDER))
+                .text_sm();
+        } else if msg.is_self {
+            bubble = bubble
+                .bg(rgb(theme::SELF_BUBBLE))
+                .border_color(rgb(0xbfdbfe));
+        } else {
+            bubble = bubble
+                .bg(rgb(theme::OTHER_BUBBLE))
+                .border_color(rgb(theme::BORDER));
+        }
+
+        if !is_system {
+            bubble = bubble.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::ACCENT))
+                            .child(who),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::SUBTLE))
+                            .child(time),
+                    ),
+            );
+        }
+
+        let mut segs: Vec<AnyElement> = Vec::new();
+        if msg.segments.is_empty() {
+            segs.push(
+                div()
+                    .text_sm()
+                    .text_color(rgb(theme::MUTED))
+                    .child("[空消息 / 系统占位]")
+                    .into_any_element(),
+            );
+        } else {
+            for (si, seg) in msg.segments.iter().enumerate() {
+                segs.push(Self::render_segment(seg, msg.msg_id, si, show_media, cx));
+            }
+        }
+        bubble = bubble.children(segs);
+
+        let aligned = if is_system {
+            div().w_full().flex().justify_center()
+        } else if msg.is_self {
+            div().w_full().flex().justify_end()
+        } else {
+            div().w_full().flex().justify_start()
+        };
+        row = row.child(aligned.child(bubble));
+        row.into_any_element()
+    }
+
+    fn render_segment(
+        seg: &Segment,
+        msg_id: i64,
+        si: usize,
+        show_media: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match seg {
+            Segment::Text { text, .. } => div()
+                .text_sm()
+                .text_color(rgb(theme::TEXT))
+                .whitespace_normal()
+                .child(text.clone())
+                .into_any_element(),
+            Segment::RichText { text } => div()
+                .text_sm()
+                .text_color(rgb(theme::TEXT))
+                .whitespace_normal()
+                .child(text.clone())
+                .into_any_element(),
+            Segment::Image {
+                md5,
+                file_name,
+                local_path,
+                width,
+                height,
+                ..
+            } => {
+                let path = local_path
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file());
+                if show_media {
+                    if let Some(path) = path {
+                        let path_for_click = path.clone();
+                        return img(path)
+                            .id(format!("msg-image-{}-{}", msg_id, si))
+                            .w(px(180.))
+                            .h(px(130.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .object_fit(ObjectFit::Contain)
+                            .cursor_pointer()
+                            .with_fallback(|| {
+                                div()
+                                    .w(px(180.))
+                                    .h(px(130.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .bg(rgb(theme::CARD))
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .child("[图片加载失败]")
+                                    .into_any_element()
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.preview_image = Some(path_for_click.clone());
+                                cx.notify();
+                            }))
+                            .into_any_element();
+                    }
+                }
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(theme::CARD))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_xs()
+                    .text_color(rgb(theme::MUTED))
+                    .child(format!(
+                        "[图片] {} · {}x{} · md5={}",
+                        if file_name.is_empty() { "(未命名)" } else { file_name.as_str() },
+                        width,
+                        height,
+                        md5
+                    ))
+                    .into_any_element()
+            }
+            Segment::Reply {
+                target_msg_id,
+                target_time,
+                summary,
+                sender_name,
+                inner,
+                ..
+            } => {
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(theme::CARD))
+                    .border_l_2()
+                    .border_color(rgb(theme::ACCENT));
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::SUBTLE))
+                        .child(format!(
+                            "引用 #{} · {} · {}",
+                            target_msg_id,
+                            fmt_timestamp(*target_time),
+                            sender_name
+                        )),
+                );
+                if !summary.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .whitespace_normal()
+                            .child(summary.clone()),
+                    );
+                } else {
+                    let mut inner_children: Vec<AnyElement> = Vec::new();
+                    for (idx, inner_seg) in inner.iter().take(4).enumerate() {
+                        inner_children.push(Self::render_segment(
+                            inner_seg,
+                            msg_id,
+                            si + 1000 + idx,
+                            false,
+                            cx,
+                        ));
+                    }
+                    card = card.children(inner_children);
+                }
+                card.into_any_element()
+            }
+            Segment::GrayTip { text } => div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child(format!("— {} —", text))
+                .into_any_element(),
+            Segment::File {
+                name,
+                md5,
+                size,
+                local_path,
+                ..
+            } => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("[文件] {}", if name.is_empty() { "(未命名)" } else { name.as_str() })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(format!("{} · md5={}", human_size(*size), md5)),
+                )
+                .when_some(local_path.as_ref(), |this, p| {
+                    this.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::SUBTLE))
+                            .truncate()
+                            .child(p.clone()),
+                    )
+                })
+                .into_any_element(),
+            Segment::Voice {
+                md5,
+                file_name,
+                duration_ms,
+                local_path,
+            } => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .child(format!(
+                    "[语音] {} {}",
+                    if file_name.is_empty() { "(未命名)" } else { file_name.as_str() },
+                    duration_ms
+                        .map(|d| format!("{:.1}s", d as f64 / 1000.0))
+                        .unwrap_or_default()
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(format!(
+                            "md5={}{}",
+                            md5,
+                            local_path
+                                .as_ref()
+                                .map(|p| format!(" · {}", p))
+                                .unwrap_or_default()
+                        )),
+                )
+                .into_any_element(),
+            Segment::Video {
+                file_name,
+                md5,
+                width,
+                height,
+                duration,
+                local_path,
+                ..
+            } => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .child(format!(
+                    "[视频] {} · {}x{} · {}s",
+                    if file_name.is_empty() { "(未命名)" } else { file_name.as_str() },
+                    width,
+                    height,
+                    duration.unwrap_or(0)
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child(format!(
+                            "md5={}{}",
+                            md5,
+                            local_path
+                                .as_ref()
+                                .map(|p| format!(" · {}", p))
+                                .unwrap_or_default()
+                        )),
+                )
+                .into_any_element(),
+            Segment::Face { id, text } => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .text_sm()
+                .child(if text.is_empty() {
+                    format!("[QQ 表情 {}]", id)
+                } else {
+                    format!("[QQ 表情 {}] {}", id, text)
+                })
+                .into_any_element(),
+            Segment::MarketFace { pack_id, name, .. } => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .text_sm()
+                .child(format!(
+                    "[商城表情] {} (pack={})",
+                    if name.is_empty() { "(未命名)" } else { name.as_str() },
+                    pack_id
+                ))
+                .into_any_element(),
+            Segment::Forward { json } => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child(format!(
+                    "[合并转发/卡片] {}",
+                    json.chars().take(120).collect::<String>()
+                ))
+                .into_any_element(),
+            Segment::Ark { xml, name } => {
+                let brief = xml
+                    .find("brief=\"")
+                    .and_then(|pos| {
+                        let rest = &xml[pos + 7..];
+                        rest.find('"').map(|end| rest[..end].to_string())
+                    })
+                    .unwrap_or_else(|| xml.chars().take(100).collect());
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(theme::CARD))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_xs()
+                    .child(format!("[卡片 {}] {}", name, brief))
+                    .into_any_element()
+            }
+            Segment::RedBag { summary } => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .text_sm()
+                .child(format!(
+                    "[红包] {}",
+                    if summary.is_empty() { "(无摘要)" } else { summary.as_str() }
+                ))
+                .into_any_element(),
+            Segment::Call {
+                call_type,
+                duration,
+                summary,
+            } => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .text_sm()
+                .child(format!(
+                    "[通话] type={} {}s {}",
+                    call_type, duration, summary
+                ))
+                .into_any_element(),
+            Segment::Unknown { content_type, raw_len } => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .text_xs()
+                .text_color(rgb(theme::MUTED))
+                .child(format!("[未知消息段 type={} {} bytes]", content_type, raw_len))
+                .into_any_element(),
+            Segment::Corrupted { msg_id } => div()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .bg(rgb(theme::CARD))
+                .text_xs()
+                .text_color(rgb(theme::DANGER))
+                .child(format!("[消息内容损坏 #{}]", msg_id))
+                .into_any_element(),
+        }
+    }
+
+    fn render_search_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let msg_results = self.state.search_results.clone();
+        let cache_results = self.state.cache_results.clone();
+        if msg_results.is_empty() && cache_results.is_empty() {
+            return None;
+        }
+        let total = if !msg_results.is_empty() {
+            msg_results.len()
+        } else {
+            cache_results.len()
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (idx, msg) in msg_results.iter().take(100).enumerate() {
+            let time = msg.time;
+            let sender = if msg.is_self {
+                "我".to_string()
+            } else if !msg.sender_card.is_empty() {
+                msg.sender_card.clone()
+            } else if !msg.sender_name.is_empty() {
+                msg.sender_name.clone()
+            } else {
+                format!("QQ {}", msg.sender_qq)
+            };
+            let text = message_plain_text(msg);
+            rows.push(
+                div()
+                    .id(("search-msg", idx))
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .hover(|this| this.bg(rgb(theme::HOVER)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.jump_to_message_result(time, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(theme::SUBTLE))
+                            .child(fmt_timestamp(time)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(80.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(theme::ACCENT))
+                            .child(sender),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT))
+                            .child(text),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (idx, item) in cache_results.iter().take(100).enumerate() {
+            let time = item.time;
+            let table = item.table_name.clone();
+            let chat_id = item.chat_id;
+            let sender = if item.is_self {
+                "我".to_string()
+            } else if !item.sender_card.is_empty() {
+                item.sender_card.clone()
+            } else if !item.sender_name.is_empty() {
+                item.sender_name.clone()
+            } else {
+                format!("QQ {}", item.sender_qq)
+            };
+            rows.push(
+                div()
+                    .id(("search-cache", idx))
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(theme::BORDER))
+                    .hover(|this| this.bg(rgb(theme::HOVER)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.jump_to_cached_result(table.clone(), chat_id, time, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(theme::SUBTLE))
+                            .child(fmt_timestamp(time)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(px(80.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(theme::ACCENT))
+                            .child(sender),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT))
+                            .child(item.text.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        Some(
+            div()
+                .w_full()
+                .max_h(px(190.))
+                .flex()
+                .flex_col()
+                .bg(rgb(theme::SURFACE))
+                .border_b_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("搜索结果（{} 条，显示前 100 条）", total)),
+                        )
+                        .child(
+                            Button::new("hide-search")
+                                .small()
+                                .ghost()
+                                .label("收起")
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.show_search_results = false;
+                                        cx.notify();
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("search-result-rows")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_scroll()
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.state.db.is_none() && self.loading_text.is_none() {
+            return self.render_welcome(cx);
+        }
+        let selected = self.state.selected.clone();
+        let mut main = div()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG));
+
+        // 标题与诊断信息
+        let mut title_row = div()
+            .w_full()
+            .px_4()
+            .py_3()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .bg(rgb(theme::SURFACE))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER));
+        let title = selected
+            .as_ref()
+            .map(|s| {
+                format!(
+                    "{} · {}（{} 条消息）",
+                    s.title,
+                    kind_label(s.kind),
+                    s.msg_count
+                )
+            })
+            .unwrap_or_else(|| "未选择会话".into());
+        let total_msgs: i64 = self.state.all_sessions.iter().map(|s| s.msg_count.max(0)).sum();
+        let damaged = self
+            .state
+            .all_sessions
+            .iter()
+            .filter(|s| s.damaged)
+            .count();
+        let (aux_profiles, aux_groups, aux_warnings) = self
+            .state
+            .db
+            .as_ref()
+            .map(|db| (db.aux.profiles.len(), db.aux.groups.len(), db.aux.warnings.len()))
+            .unwrap_or((0, 0, 0));
+        let diag = format!(
+            "{} 会话 · {} 条消息 · 损坏会话 {} · 辅助资料 {}/{} 人/群{}",
+            self.state.all_sessions.len(),
+            total_msgs,
+            damaged,
+            aux_profiles,
+            aux_groups,
+            if aux_warnings > 0 {
+                format!(" · {} 条警告", aux_warnings)
+            } else {
+                String::new()
+            }
+        );
+        title_row = title_row.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT))
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .truncate()
+                        .child(diag),
+                ),
+        );
+        if let Some(text) = self.loading_text.clone() {
+            title_row = title_row.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(theme::ACCENT))
+                    .child(text),
+            );
+        }
+        main = main.child(title_row);
+
+        // 搜索栏 + 时间跳转
+        let search_row = div()
+            .w_full()
+            .px_4()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .bg(rgb(theme::SURFACE))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(Input::new(&self.search_input).small().w(px(230.)))
+                    .child(Input::new(&self.sender_input).small().w(px(150.)))
+                    .child(
+                        Button::new("search-current")
+                            .small()
+                            .primary()
+                            .label("本会话搜索")
+                            .disabled(self.state.selected.is_none())
+                            .on_click(cx.listener(Self::on_search_current)),
+                    )
+                    .child(
+                        Button::new("search-cache")
+                            .small()
+                            .label("缓存搜索")
+                            .on_click(cx.listener(Self::on_search_cache)),
+                    )
+                    .child(
+                        Button::new("clear-search")
+                            .small()
+                            .ghost()
+                            .label("清除")
+                            .on_click(cx.listener(Self::on_clear_search)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(Input::new(&self.jump_input).small().w(px(250.)))
+                    .child(
+                        Button::new("jump-time")
+                            .small()
+                            .label("跳转时间")
+                            .disabled(self.state.selected.is_none())
+                            .on_click(cx.listener(Self::on_jump_time)),
+                    )
+                    .child(
+                        Button::new("load-older")
+                            .small()
+                            .label("加载更早")
+                            .disabled(!self.state.has_more_older)
+                            .on_click(cx.listener(Self::on_load_older)),
+                    )
+                    .child(
+                        Button::new("load-newer")
+                            .small()
+                            .label("加载更新")
+                            .disabled(!self.state.has_more_newer)
+                            .on_click(cx.listener(Self::on_load_newer)),
+                    )
+                    .when(self.state.damaged, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::DANGER))
+                                .child("当前分页遇到损坏页，已跳过坏批"),
+                        )
+                    }),
+            );
+        main = main.child(search_row);
+
+        if self.show_search_results {
+            if let Some(panel) = self.render_search_panel(cx) {
+                main = main.child(panel);
+            }
+        }
+
+        if selected.is_none() {
+            main = main.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(theme::MUTED))
+                    .child("从左侧选择会话开始查看"),
+            );
+            return main.into_any_element();
+        }
+
+        if self.state.messages.is_empty() {
+            main = main.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(theme::MUTED))
+                    .child("该会话没有可读取的消息"),
+            );
+            return main.into_any_element();
+        }
+
+        let show_media = self.state.show_media;
+        let mut sizes: Vec<Size<Pixels>> = Vec::with_capacity(self.state.messages.len());
+        for (ix, msg) in self.state.messages.iter().enumerate() {
+            let day_change = ix == 0
+                || self
+                    .state
+                    .messages
+                    .get(ix.saturating_sub(1))
+                    .map(|prev| prev.date_bucket != msg.date_bucket)
+                    .unwrap_or(true);
+            let h = estimate_message_height(msg, show_media, day_change);
+            sizes.push(size(px(0.), h));
+        }
+        let sizes = Rc::new(sizes);
+        let view = cx.entity();
+        let scroll = self.message_scroll.clone();
+        let list = v_virtual_list(view, "message-list", sizes, |this, range, _window, cx| {
+            let mut rows = Vec::with_capacity(range.len());
+            for ix in range {
+                rows.push(this.render_message_row(ix, cx));
+            }
+            rows
+        })
+        .track_scroll(&scroll)
+        .size_full();
+        main = main.child(div().flex_1().min_h(px(0.)).child(list));
+        main.into_any_element()
+    }
+
+    fn render_welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_4()
+            .bg(rgb(theme::BG))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT))
+                    .child("QQ 聊天记录查看器"),
+            )
+            .child(
+                div()
+                    .max_w(px(560.))
+                    .text_sm()
+                    .text_color(rgb(theme::MUTED))
+                    .child(
+                        "只读打开 QQNT 的 nt_msg.db（支持加密原始库与明文库）。也可把 .db 文件或 nt_data 目录拖入窗口。",
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_3()
+                    .child(
+                        Button::new("welcome-open")
+                            .primary()
+                            .label("打开数据库")
+                            .on_click(cx.listener(Self::on_open_db)),
+                    )
+                    .child(
+                        Button::new("welcome-media")
+                            .label("选择 nt_data 目录")
+                            .on_click(cx.listener(Self::on_media_dir)),
+                    ),
+            )
+            .when_some(self.state.error.clone(), |this, err| {
+                this.child(
+                    div()
+                        .max_w(px(560.))
+                        .p_3()
+                        .rounded_md()
+                        .bg(rgb(0xfef2f2))
+                        .border_1()
+                        .border_color(rgb(0xfecaca))
+                        .text_xs()
+                        .text_color(rgb(theme::DANGER))
+                        .child(err),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_preview(&self, path: &Path, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("preview-overlay")
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .w_full()
+            .h_full()
+            .bg(rgb(0x000000).opacity(0.78))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.preview_image = None;
+                cx.notify();
+            }))
+            .child(
+                img(path.to_path_buf())
+                    .max_w(px(920.))
+                    .max_h(px(680.))
+                    .rounded_md()
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xffffff))
+                    .child(format!("{} · 点击任意位置关闭", path.display())),
+            )
+            .into_any_element()
+    }
+
+    fn render_key_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let pending = self
+            .pending_key_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        div()
+            .id("key-overlay")
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .w_full()
+            .h_full()
+            .bg(rgb(0x000000).opacity(0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(480.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_5()
+                    .rounded_lg()
+                    .bg(rgb(theme::SURFACE))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("需要数据库密钥"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .child(format!(
+                                "{} 是加密库。请输入 32 位十六进制密钥或文本密钥（仅保存在内存，不写日志）。",
+                                pending
+                            )),
+                    )
+                    .child(Input::new(&self.key_input))
+                    .when_some(self.key_dialog_error.clone(), |this, err| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::DANGER))
+                                .child(err),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("key-file")
+                                    .small()
+                                    .label("读取 .ntqq_key")
+                                    .on_click(cx.listener(Self::on_key_file_pick)),
+                            )
+                            .child(
+                                Button::new("key-cancel")
+                                    .small()
+                                    .ghost()
+                                    .label("取消")
+                                    .on_click(cx.listener(Self::on_key_cancel)),
+                            )
+                            .child(
+                                Button::new("key-confirm")
+                                    .small()
+                                    .primary()
+                                    .label("解锁")
+                                    .on_click(cx.listener(Self::on_key_confirm)),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for ViewerApp {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.confirm_key_requested {
+            self.confirm_key_requested = false;
+            self.confirm_key(_window, cx);
+        }
+        let mut root = div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::BG))
+            .text_color(rgb(theme::TEXT))
+            .font_family(ui_font());
+
+        root = root.on_drop::<ExternalPaths>(cx.listener(Self::on_dropped_paths));
+        root = root.child(self.render_top_bar(_window, cx));
+        root = root.child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(self.render_sidebar(cx))
+                .child(self.render_main(cx)),
+        );
+
+        if let Some(path) = self.preview_image.clone() {
+            root = root.child(self.render_preview(&path, cx));
+        }
+        if self.show_key_dialog {
+            root = root.child(self.render_key_dialog(cx));
+        }
+
+        root
+    }
+}
