@@ -3,11 +3,13 @@
 //! 实现原则：
 //! - 只读打开进程（`OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)`）+ `ReadProcessMemory`
 //! - 不注入、不 hook、不修改目标进程
-//! - 扫描明文内存中的 32 位十六进制字符串（ASCII / UTF-16LE 均支持），
-//!   使用已读取的 SQLCipher 第 1 页做 HMAC 校验，只返回确实能解密当前库的密钥
+//! - 以 NTQQ/SQLCipher 内存中的 `\x09HMAC_SHA1` 锚点为基准，仅检查锚点附近
+//!   16 字节对齐的候选窗口（原生客户端密钥紧邻该锚点），再用当前库第 1 页
+//!   SQLCipher HMAC 校验，避免对整块内存做海量 PBKDF2 尝试
 //! - 仅 Windows 提供实现；其他平台返回明确错误
 
-use std::collections::HashSet;
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::path::Path;
 
 #[cfg(not(windows))]
@@ -20,134 +22,105 @@ pub fn is_supported() -> bool {
     cfg!(windows)
 }
 
-#[cfg(windows)]
-const MAX_CANDIDATES: usize = 100_000;
+const ANCHOR: &[u8] = b"\x09HMAC_SHA1";
+const ALIGN: usize = 16;
+const KEY_LEN: usize = 16;
+const RADIUS: usize = 0x200;
+/// 同一编解码上下文锚点间距上限（与 x_key_scanner 的聚类策略一致）。
+const CLUSTER_GAP: usize = 0x4000;
+/// 从锚点密集区中心向外搜索的最大距离。
+const CLUSTER_MAX_OUT: usize = 0x20000;
+const MIN_CLUSTER_ANCHORS: usize = 4;
+const CLUSTER_KEYS_PER: usize = 256;
 
-struct CandidateScanner {
-    seen: HashSet<String>,
-    checked: usize,
-    max: usize,
-    limit_hit: bool,
+fn is_non_space_printable(b: u8) -> bool {
+    (0x21..0x7f).contains(&b)
 }
 
-impl CandidateScanner {
-    fn new(max: usize) -> Self {
-        Self {
-            seen: HashSet::new(),
-            checked: 0,
-            max,
-            limit_hit: false,
-        }
-    }
-
-    fn add_bytes(&mut self, bytes: &[u8]) -> Option<String> {
-        if bytes.len() != 32 || !bytes.iter().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let mut s = String::with_capacity(32);
-        for &b in bytes {
-            s.push((b as char).to_ascii_lowercase());
-        }
-        if !self.seen.insert(s.clone()) {
-            return None;
-        }
-        self.checked += 1;
-        if self.checked > self.max {
-            self.limit_hit = true;
-            return None;
-        }
-        Some(s)
-    }
+/// 密钥候选：16 字节可打印、非空白，且不全是字母数字（排除普通字符串）。
+fn key_ok(win: &[u8]) -> bool {
+    win.len() == KEY_LEN
+        && win.iter().all(|&b| is_non_space_printable(b))
+        && !win.iter().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn scan_ascii_run(
-    run: &[u8],
-    scanner: &mut CandidateScanner,
-    validate: &mut impl FnMut(&str) -> bool,
-) -> bool {
-    if run.len() < 32 {
-        return false;
-    }
-    let windows = run.len() - 31;
-    let step = if run.len() <= 512 {
-        1
-    } else {
-        (windows + 127) / 128
-    };
-    let mut start = 0;
-    while start + 32 <= run.len() {
-        if let Some(cand) = scanner.add_bytes(&run[start..start + 32]) {
-            if validate(&cand) {
-                return true;
-            }
-        }
-        if scanner.limit_hit {
-            return false;
-        }
-        start += step;
-    }
-    false
-}
-
-fn scan_chunk(
-    data: &[u8],
-    scanner: &mut CandidateScanner,
-    validate: &mut impl FnMut(&str) -> bool,
-) -> bool {
-    // ASCII runs
-    let mut i = 0usize;
-    while i < data.len() {
-        if data[i].is_ascii_hexdigit() {
-            let start = i;
-            while i < data.len() && data[i].is_ascii_hexdigit() {
-                i += 1;
-            }
-            if scan_ascii_run(&data[start..i], scanner, validate) {
-                return true;
-            }
-            if scanner.limit_hit {
-                return false;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    // UTF-16LE runs: [hex_ascii, 0x00]
-    let mut i = 0usize;
-    while i + 1 < data.len() {
-        if data[i].is_ascii_hexdigit() && data[i + 1] == 0 {
-            let mut chars: Vec<u8> = Vec::new();
-            let mut j = i;
-            while j + 1 < data.len() && data[j].is_ascii_hexdigit() && data[j + 1] == 0 {
-                chars.push(data[j]);
-                j += 2;
-            }
-            if scan_ascii_run(&chars, scanner, validate) {
-                return true;
-            }
-            if scanner.limit_hit {
-                return false;
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-/// 纯函数：提取一段内存数据里的 32 位十六进制候选（用于测试/离线分析）。
-pub fn find_hex_key_candidates(data: &[u8]) -> Vec<String> {
-    let mut scanner = CandidateScanner::new(10_000);
+/// 查找 `\x09HMAC_SHA1` 锚点，返回与其对应的 16 字节对齐槽位偏移。
+/// 原生 NTQQ 把 16 字节 raw key 放在该槽位附近。
+fn find_anchors(data: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
-    {
-        let mut collect = |cand: &str| -> bool {
-            out.push(cand.to_string());
-            false
+    let mut pos = 0usize;
+    while pos + ANCHOR.len() <= data.len() {
+        let Some(rel) = data[pos..].iter().position(|&b| b == 0x09) else {
+            break;
         };
-        let _ = scan_chunk(data, &mut scanner, &mut collect);
+        let p = pos + rel;
+        if p + ANCHOR.len() <= data.len() && &data[p..p + ANCHOR.len()] == ANCHOR {
+            if let Some(slot) = p.checked_sub(1) {
+                if slot % ALIGN == 0 {
+                    out.push(slot);
+                }
+            }
+            pos = p + ANCHOR.len();
+        } else {
+            pos = p + 1;
+        }
     }
     out
+}
+
+/// 从锚点槽位向两侧按 16 字节步进，寻找最近的可疑密钥窗口。
+fn nearest_key(data: &[u8], anchor: usize) -> Option<[u8; KEY_LEN]> {
+    let n = data.len();
+    let a16 = (anchor / ALIGN) * ALIGN;
+    let mut step = 0usize;
+    while step <= RADIUS {
+        let left = a16.checked_sub(step);
+        let right = if step == 0 {
+            None
+        } else {
+            a16.checked_add(step)
+        };
+        for cand in [left, right].into_iter().flatten() {
+            if cand + KEY_LEN <= n && key_ok(&data[cand..cand + KEY_LEN]) {
+                let mut w = [0u8; KEY_LEN];
+                w.copy_from_slice(&data[cand..cand + KEY_LEN]);
+                return Some(w);
+            }
+        }
+        step += ALIGN;
+    }
+    None
+}
+
+fn key_at(data: &[u8], off: usize) -> Option<[u8; KEY_LEN]> {
+    if off + KEY_LEN <= data.len() && key_ok(&data[off..off + KEY_LEN]) {
+        let mut w = [0u8; KEY_LEN];
+        w.copy_from_slice(&data[off..off + KEY_LEN]);
+        Some(w)
+    } else {
+        None
+    }
+}
+
+/// 把目标区域重新按聚类中心读取一小段，收集密集锚点中心附近的候选。
+/// 原生客户端通常不需要这一步，但 Electron/漂移版本可借此兜底。
+fn cluster_center(anchors: &[usize]) -> Option<usize> {
+    if anchors.len() < MIN_CLUSTER_ANCHORS {
+        return None;
+    }
+    let mut best: Option<(usize, usize, usize)> = None; // start, end, count
+    let mut start = 0usize;
+    for i in 1..=anchors.len() {
+        let split = i == anchors.len() || anchors[i] - anchors[i - 1] > CLUSTER_GAP;
+        if split {
+            let count = i - start;
+            if count >= MIN_CLUSTER_ANCHORS && best.map(|(_, _, c)| count > c).unwrap_or(true) {
+                best = Some((anchors[start], anchors[i - 1], count));
+            }
+            start = i;
+        }
+    }
+    best.map(|(s, e, _)| (s + e) / 2)
 }
 
 /// 从运行中的 QQ 进程内存扫描并校验当前数据库的密钥。
@@ -169,12 +142,16 @@ pub fn extract_key_from_qq_process(db_path: &Path) -> CoreResult<Passphrase> {
 
 #[cfg(windows)]
 mod win {
+    use std::collections::HashSet;
     use std::ffi::c_void;
     use std::io::{Read, Seek, SeekFrom};
     use std::mem::{size_of, zeroed, MaybeUninit};
     use std::path::Path;
 
-    use super::{scan_chunk, CandidateScanner, MAX_CANDIDATES};
+    use super::{
+        cluster_center, find_anchors, key_at, nearest_key, ALIGN, CLUSTER_KEYS_PER,
+        CLUSTER_MAX_OUT, KEY_LEN, MIN_CLUSTER_ANCHORS,
+    };
     use crate::error::{CoreError, CoreResult};
     use crate::key_provider::Passphrase;
     use crate::nt_sqlcipher::{
@@ -185,6 +162,8 @@ mod win {
     type Bool = i32;
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
+    const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
     const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
     const PROCESS_VM_READ: u32 = 0x0010;
     const MEM_COMMIT: u32 = 0x1000;
@@ -199,9 +178,10 @@ mod win {
     const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
     const PAGE_GUARD: u32 = 0x100;
 
-    const CHUNK_SIZE: usize = 2 * 1024 * 1024;
-    const OVERLAP: usize = 128;
-    const MAX_REGION_SCAN: usize = 1024 * 1024 * 1024; // 每区域最多扫描 1 GiB
+    /// 每次读 4 MiB，并在两侧各多读 1 KiB，确保锚点和附近 key 不跨块丢失。
+    const CHUNK_SIZE: usize = 4 * 1024 * 1024;
+    const OVERLAP: usize = 1024;
+    const MAX_REGION_SCAN: usize = 512 * 1024 * 1024; // 每区域最多扫描 512 MiB
     const MAX_TOTAL_SCAN: u64 = 8 * 1024 * 1024 * 1024; // 总计最多 8 GiB
 
     #[repr(C)]
@@ -216,6 +196,20 @@ mod win {
         pc_pri_class_base: i32,
         dw_flags: u32,
         sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct ModuleEntry32W {
+        dw_size: u32,
+        th32_module_id: u32,
+        th32_process_id: u32,
+        glblcnt_usage: u32,
+        proccnt_usage: u32,
+        mod_base_addr: *mut u8,
+        mod_base_size: u32,
+        h_module: Handle,
+        sz_module: [u16; 256],
+        sz_exe_path: [u16; 260],
     }
 
     #[repr(C)]
@@ -234,6 +228,8 @@ mod win {
         fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> Handle;
         fn Process32FirstW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
         fn Process32NextW(h_snapshot: Handle, lppe: *mut ProcessEntry32W) -> Bool;
+        fn Module32FirstW(h_snapshot: Handle, lpme: *mut ModuleEntry32W) -> Bool;
+        fn Module32NextW(h_snapshot: Handle, lpme: *mut ModuleEntry32W) -> Bool;
         fn OpenProcess(
             dw_desired_access: u32,
             b_inherit_handle: Bool,
@@ -258,7 +254,7 @@ mod win {
     struct OwnedHandle(Handle);
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
-            if !self.0.is_null() {
+            if !self.0.is_null() && !invalid_handle(self.0) {
                 unsafe {
                     CloseHandle(self.0);
                 }
@@ -295,6 +291,27 @@ mod win {
         )
     }
 
+    /// 检查目标进程是否加载了 `wrapper.node`（NTQQ 数据库密钥所在的原生模块）。
+    fn process_has_wrapper(pid: u32) -> bool {
+        let snap =
+            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+        if snap.is_null() || invalid_handle(snap) {
+            return false;
+        }
+        let _snap = OwnedHandle(snap);
+        let mut entry: ModuleEntry32W = unsafe { zeroed() };
+        entry.dw_size = size_of::<ModuleEntry32W>() as u32;
+        let mut ok = unsafe { Module32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            let name = wide_name_to_string(&entry.sz_module);
+            if name.eq_ignore_ascii_case("wrapper.node") {
+                return true;
+            }
+            ok = unsafe { Module32NextW(snap, &mut entry) };
+        }
+        false
+    }
+
     pub fn extract(db_path: &Path) -> CoreResult<Passphrase> {
         validate_nt_file(db_path)?;
         let salt = read_salt(db_path)?;
@@ -306,23 +323,32 @@ mod win {
             f.read_exact(&mut page1).map_err(CoreError::Io)?;
         }
 
-        let mut scanner = CandidateScanner::new(MAX_CANDIDATES);
-        let mut found: Option<String> = None;
-        scan_qq_processes(salt, &page1, &mut scanner, &mut found)?;
-        scanner.seen.clear();
+        let validator = KeyValidator { salt, page1 };
+        let mut found: Option<[u8; KEY_LEN]> = None;
+        scan_qq_processes(&validator, &mut found)?;
         match found {
-            Some(hex) => Passphrase::from_input(&hex),
+            Some(key) => Ok(Passphrase::from_bytes(key.to_vec())),
             None => Err(CoreError::MemoryScan(
                 "已扫描 QQ 进程内存，但未找到能解密当前数据库的密钥（可能 QQ 未登录/版本不支持，请手动输入）".into(),
             )),
         }
     }
 
-    fn scan_qq_processes(
+    struct KeyValidator {
         salt: [u8; 16],
-        page1: &[u8; CIPHER_PAGE_SIZE],
-        scanner: &mut CandidateScanner,
-        found: &mut Option<String>,
+        page1: [u8; CIPHER_PAGE_SIZE],
+    }
+
+    impl KeyValidator {
+        fn validate(&self, key: &[u8; KEY_LEN]) -> bool {
+            let dec = PageDecryptor::new(key, self.salt);
+            dec.decrypt_page(1, &self.page1).is_ok()
+        }
+    }
+
+    fn scan_qq_processes(
+        validator: &KeyValidator,
+        found: &mut Option<[u8; KEY_LEN]>,
     ) -> CoreResult<()> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot.is_null() || invalid_handle(snapshot) {
@@ -341,14 +367,25 @@ mod win {
                 "枚举进程失败（Process32FirstW）".into(),
             ));
         }
-        let mut pids: Vec<u32> = Vec::new();
+        let mut wrapper_pids: Vec<u32> = Vec::new();
+        let mut name_pids: Vec<u32> = Vec::new();
         while ok != 0 {
-            let name = wide_name_to_string(&entry.sz_exe_file);
-            if is_qq_process_name(&name) && entry.th32_process_id != 0 {
-                pids.push(entry.th32_process_id);
+            let pid = entry.th32_process_id;
+            if pid != 0 {
+                let name = wide_name_to_string(&entry.sz_exe_file);
+                if is_qq_process_name(&name) {
+                    if process_has_wrapper(pid) {
+                        wrapper_pids.push(pid);
+                    } else {
+                        name_pids.push(pid);
+                    }
+                }
             }
             ok = unsafe { Process32NextW(snapshot, &mut entry) };
         }
+        let mut pids = wrapper_pids;
+        pids.extend(name_pids);
+        pids.dedup();
         if pids.is_empty() {
             return Err(CoreError::MemoryScan(
                 "未找到运行中的 QQ 进程（QQ.exe / QQNT.exe），请先登录 QQ 后重试".into(),
@@ -357,6 +394,8 @@ mod win {
 
         let mut opened = 0usize;
         let mut total_scanned: u64 = 0;
+        let mut cluster_candidates: Vec<[u8; KEY_LEN]> = Vec::new();
+        let mut seen_candidates: HashSet<[u8; KEY_LEN]> = HashSet::new();
         for pid in pids {
             let handle =
                 unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
@@ -365,8 +404,14 @@ mod win {
             }
             let _guard = OwnedHandle(handle);
             opened += 1;
-            let found_in_proc =
-                scan_one_process(handle, salt, page1, scanner, found, &mut total_scanned)?;
+            let found_in_proc = scan_one_process(
+                handle,
+                validator,
+                found,
+                &mut total_scanned,
+                &mut seen_candidates,
+                &mut cluster_candidates,
+            )?;
             if found_in_proc {
                 return Ok(());
             }
@@ -376,16 +421,27 @@ mod win {
                 "找到 QQ 进程但无法打开（请确保查看器与 QQ 以同一用户身份运行，必要时检查安全软件拦截）".into(),
             ));
         }
+
+        // 普通锚点附近没命中时，再验证锚点密集区中心附近收集到的候选。
+        for key in cluster_candidates {
+            if found.is_some() {
+                break;
+            }
+            if validator.validate(&key) {
+                *found = Some(key);
+                break;
+            }
+        }
         Ok(())
     }
 
     fn scan_one_process(
         process: Handle,
-        salt: [u8; 16],
-        page1: &[u8; CIPHER_PAGE_SIZE],
-        scanner: &mut CandidateScanner,
-        found: &mut Option<String>,
+        validator: &KeyValidator,
+        found: &mut Option<[u8; KEY_LEN]>,
         total_scanned: &mut u64,
+        seen_candidates: &mut HashSet<[u8; KEY_LEN]>,
+        cluster_candidates: &mut Vec<[u8; KEY_LEN]>,
     ) -> CoreResult<bool> {
         let mut address: usize = 0;
         loop {
@@ -422,18 +478,13 @@ mod win {
                     process,
                     base,
                     scan_len,
-                    salt,
-                    page1,
-                    scanner,
+                    validator,
                     found,
                     total_scanned,
+                    seen_candidates,
+                    cluster_candidates,
                 )? {
                     return Ok(true);
-                }
-                if scanner.limit_hit {
-                    return Err(CoreError::MemoryScan(
-                        "内存中的十六进制候选过多，已中止扫描（请手动输入密钥）".into(),
-                    ));
                 }
             }
             address = match base.checked_add(size) {
@@ -449,62 +500,113 @@ mod win {
         process: Handle,
         base: usize,
         len: usize,
-        salt: [u8; 16],
-        page1: &[u8; CIPHER_PAGE_SIZE],
-        scanner: &mut CandidateScanner,
-        found: &mut Option<String>,
+        validator: &KeyValidator,
+        found: &mut Option<[u8; KEY_LEN]>,
         total_scanned: &mut u64,
+        seen_candidates: &mut HashSet<[u8; KEY_LEN]>,
+        cluster_candidates: &mut Vec<[u8; KEY_LEN]>,
     ) -> CoreResult<bool> {
-        let mut offset: usize = 0;
-        let mut carry: Vec<u8> = Vec::new();
+        let mut region_anchors: Vec<usize> = Vec::new();
+        let mut offset = 0usize;
         while offset < len {
             if *total_scanned >= MAX_TOTAL_SCAN {
                 return Ok(false);
             }
-            let remaining = len - offset;
-            let want = remaining.min(CHUNK_SIZE);
+            let window_start = offset.saturating_sub(OVERLAP);
+            let window_end = offset
+                .saturating_add(CHUNK_SIZE)
+                .saturating_add(OVERLAP)
+                .min(len);
+            let want = window_end.saturating_sub(window_start);
+            if want == 0 {
+                break;
+            }
             let mut buf = vec![0u8; want];
             let mut bytes_read: usize = 0;
             let ok = unsafe {
                 ReadProcessMemory(
                     process,
-                    (base + offset) as *const c_void,
+                    base.wrapping_add(window_start) as *const c_void,
                     buf.as_mut_ptr() as *mut c_void,
                     want,
                     &mut bytes_read,
                 )
             };
-            if ok != 0 && bytes_read > 0 {
-                *total_scanned += bytes_read as u64;
-                let mut data = Vec::with_capacity(carry.len() + bytes_read);
-                data.extend_from_slice(&carry);
-                data.extend_from_slice(&buf[..bytes_read]);
-                let hit = {
-                    let mut validate = |cand: &str| -> bool {
-                        if let Ok(pass) = Passphrase::from_input(cand) {
-                            let dec = PageDecryptor::new(pass.as_slice(), salt);
-                            if dec.decrypt_page(1, page1).is_ok() {
-                                *found = Some(cand.to_ascii_lowercase());
-                                return true;
-                            }
-                        }
-                        false
+            if ok == 0 && bytes_read == 0 {
+                offset = offset.saturating_add(CHUNK_SIZE);
+                continue;
+            }
+            if bytes_read == 0 {
+                offset = offset.saturating_add(CHUNK_SIZE);
+                continue;
+            }
+            *total_scanned += bytes_read as u64;
+            let data = &buf[..bytes_read];
+
+            for local_slot in find_anchors(data) {
+                let abs_slot = window_start.saturating_add(local_slot);
+                if abs_slot < offset || abs_slot >= offset.saturating_add(CHUNK_SIZE) {
+                    continue;
+                }
+                region_anchors.push(abs_slot);
+                if let Some(candidate) = nearest_key(data, local_slot) {
+                    if seen_candidates.insert(candidate) && validator.validate(&candidate) {
+                        *found = Some(candidate);
+                        return Ok(true);
+                    }
+                }
+            }
+            offset = offset.saturating_add(CHUNK_SIZE);
+        }
+
+        // 再次读取密集锚点中心附近的小窗口，补充 Electron/漂移布局候选。
+        if let Some(center) = cluster_center(&region_anchors) {
+            if region_anchors.len() >= MIN_CLUSTER_ANCHORS {
+                let read_start = center.saturating_sub(CLUSTER_MAX_OUT) / ALIGN * ALIGN;
+                let read_end = center
+                    .saturating_add(CLUSTER_MAX_OUT)
+                    .saturating_add(KEY_LEN)
+                    .min(len);
+                if read_end > read_start {
+                    let want = read_end - read_start;
+                    let mut buf = vec![0u8; want];
+                    let mut bytes_read: usize = 0;
+                    let ok = unsafe {
+                        ReadProcessMemory(
+                            process,
+                            base.wrapping_add(read_start) as *const c_void,
+                            buf.as_mut_ptr() as *mut c_void,
+                            want,
+                            &mut bytes_read,
+                        )
                     };
-                    scan_chunk(&data, scanner, &mut validate)
-                };
-                if hit {
-                    return Ok(true);
+                    if ok != 0 || bytes_read > 0 {
+                        let data = &buf[..bytes_read];
+                        let center_local = center.saturating_sub(read_start);
+                        let c16 = (center_local / ALIGN) * ALIGN;
+                        let mut step = 0usize;
+                        let mut added = 0usize;
+                        while step <= CLUSTER_MAX_OUT && added < CLUSTER_KEYS_PER {
+                            let offsets = [
+                                c16.checked_sub(step),
+                                if step == 0 {
+                                    None
+                                } else {
+                                    c16.checked_add(step)
+                                },
+                            ];
+                            for off in offsets.into_iter().flatten() {
+                                if let Some(key) = key_at(data, off) {
+                                    if seen_candidates.insert(key) {
+                                        cluster_candidates.push(key);
+                                        added += 1;
+                                    }
+                                }
+                            }
+                            step += ALIGN;
+                        }
+                    }
                 }
-                if scanner.limit_hit {
-                    return Ok(false);
-                }
-                let keep = data.len().min(OVERLAP);
-                carry.clear();
-                carry.extend_from_slice(&data[data.len() - keep..]);
-                offset += bytes_read;
-            } else {
-                carry.clear();
-                offset += want;
             }
         }
         Ok(false)
@@ -516,31 +618,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn find_ascii_hex_key() {
-        let data = b"junk\0abcdef0123456789abcdef0123456789\0tail";
-        let got = find_hex_key_candidates(data);
-        assert!(got.iter().any(|s| s == "abcdef0123456789abcdef0123456789"));
+    fn finds_key_beside_anchor() {
+        let mut buf = vec![0u8; 0x1000];
+        let anchor = 0x800usize;
+        buf[anchor + 1..anchor + 1 + ANCHOR.len()].copy_from_slice(ANCHOR);
+        let key = *b"nativeKEY!@#$%^&";
+        buf[anchor + 0x100..anchor + 0x100 + KEY_LEN].copy_from_slice(&key);
+
+        let anchors = find_anchors(&buf);
+        assert!(anchors.contains(&anchor));
+        assert_eq!(nearest_key(&buf, anchor), Some(key));
     }
 
     #[test]
-    fn find_utf16_hex_key() {
-        let key = "ABCDEF0123456789ABCDEF0123456789";
-        let mut data: Vec<u8> = Vec::new();
-        for b in b"before" {
-            data.push(*b);
-            data.push(0);
-        }
-        for ch in key.bytes() {
-            data.push(ch);
-            data.push(0);
-        }
-        let got = find_hex_key_candidates(&data);
-        assert!(got.iter().any(|s| s == "abcdef0123456789abcdef0123456789"));
-    }
-
-    #[test]
-    fn ignore_short_runs() {
-        let data = b"abc123\0 0123456789abcdef";
-        assert!(find_hex_key_candidates(data).is_empty());
+    fn rejects_spaces_in_key_candidates() {
+        assert!(key_ok(b"Abcdef1234567!@#"));
+        assert!(!key_ok(b"Abcdef 123456!@#"));
     }
 }

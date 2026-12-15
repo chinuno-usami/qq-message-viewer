@@ -32,10 +32,12 @@
 
 先登录 QQ，然后在密钥窗口点击“从 QQ 进程提取”（默认关闭，必须显式点击）：
 
-- 以只读方式枚举 `QQ.exe` / `QQNT.exe`，`OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)`
+- 以只读方式枚举 `QQ.exe` / `QQNT.exe`（优先加载了 `wrapper.node` 的进程），
+  `OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)`
 - `VirtualQueryEx` 枚举可读的私有/映射内存，`ReadProcessMemory` 分块读取
-- 扫描 32 位十六进制候选（ASCII 与 UTF-16LE），用当前库第 1 页 SQLCipher HMAC 校验，
-  只有确实能解密该库的候选才会被采用
+- 以内存中的 `\x09HMAC_SHA1` 锚点为基准，只检查锚点附近 16 字节对齐的候选窗口
+  （原生客户端 raw key 紧邻锚点；必要时再检查密集锚点中心附近），并用当前库第 1 页
+  SQLCipher HMAC 校验，只有确实能解密该库的候选才会被采用
 - 不注入、不 hook、不修改 QQ 进程；需要与 QQ 同一用户权限
 - 可能被杀软拦截或随 QQ 版本失效，失败会留在密钥窗口供手动输入
 
