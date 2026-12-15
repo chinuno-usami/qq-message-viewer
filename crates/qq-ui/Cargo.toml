@@ -1,0 +1,19 @@
+[package]
+name = "qq-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UI 状态层（GPUI 视图层后续以 feature 门控接入）"
+
+[features]
+gpui = []
+
+[dependencies]
+qq-core = { path = "../qq-core" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[target.'cfg(not(windows))'.dev-dependencies]
+rusqlite = "0.32"

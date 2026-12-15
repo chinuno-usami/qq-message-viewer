@@ -1,0 +1,383 @@
+//! UI 状态层：不依赖 GPUI，可在任何前端/测试中使用。
+//! 负责数据库会话、分页缓存、搜索、媒体匹配与导出。
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use qq_core::error::CoreResult;
+use qq_core::export::{export_html_file, export_mhtml_file};
+use qq_core::key_provider::Passphrase;
+use qq_core::media::{apply_media_index, MediaIndex};
+use qq_core::model::{Message, Session, SessionKind};
+use qq_core::nt_db::{Cursor, DbStats, NtDatabase, SearchFilter};
+use qq_core::search_cache::{CacheBuildOptions, CacheBuildStats, CacheSearchFilter, CachedMessage, SearchCache};
+
+pub struct UiState {
+    pub db: Option<NtDatabase>,
+    pub all_sessions: Vec<Session>,
+    /// 经过筛选后的会话列表（UI 直接渲染）
+    pub sessions: Vec<Session>,
+    pub selected: Option<Session>,
+    /// 当前会话消息，按时间/序号升序
+    pub messages: Vec<Message>,
+    pub page_size: usize,
+    pub has_more_older: bool,
+    pub has_more_newer: bool,
+    pub damaged: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub status: String,
+    pub session_filter: String,
+    pub kind_filter: Option<SessionKind>,
+    pub search_query: String,
+    pub search_results: Vec<Message>,
+    pub media_index: Option<MediaIndex>,
+    pub show_media: bool,
+    pub stats: Option<DbStats>,
+    /// 可选的本地 FTS5 搜索缓存（由上层按路径打开/同步）
+    pub search_cache: Option<SearchCache>,
+    pub cache_results: Vec<CachedMessage>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            db: None,
+            all_sessions: Vec::new(),
+            sessions: Vec::new(),
+            selected: None,
+            messages: Vec::new(),
+            page_size: 60,
+            has_more_older: false,
+            has_more_newer: false,
+            damaged: false,
+            loading: false,
+            error: None,
+            status: String::new(),
+            session_filter: String::new(),
+            kind_filter: None,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            media_index: None,
+            show_media: true,
+            stats: None,
+            search_cache: None,
+            cache_results: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for UiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiState")
+            .field("sessions", &self.sessions.len())
+            .field("selected", &self.selected.as_ref().map(|s| &s.title))
+            .field("messages", &self.messages.len())
+            .field("has_more_older", &self.has_more_older)
+            .field("has_more_newer", &self.has_more_newer)
+            .field("damaged", &self.damaged)
+            .finish()
+    }
+}
+
+fn same_session(a: &Session, b: &Session) -> bool {
+    a.id.table == b.id.table && a.id.chat_id == b.id.chat_id && a.id.peer_uid == b.id.peer_uid
+}
+
+impl UiState {
+    pub fn new() -> Self { Self::default() }
+
+    /// 打开数据库（明文或加密均可），可选加载 nt_data 媒体索引并默认选中第一个会话。
+    pub fn open(db_path: &Path, key: Option<&Passphrase>, nt_data: Option<&Path>) -> CoreResult<Self> {
+        let db = NtDatabase::open(db_path, key)?;
+        let all_sessions = db.list_sessions()?;
+        let media_index = nt_data.filter(|p| p.is_dir()).map(MediaIndex::build);
+        let mut state = Self {
+            db: Some(db),
+            all_sessions,
+            media_index,
+            ..Self::default()
+        };
+        state.rebuild_visible_sessions();
+        state.status = format!("已打开 {}（{} 个会话）", db_path.display(), state.all_sessions.len());
+        if let Some(first) = state.sessions.first().cloned() {
+            let _ = state.select_session(first);
+        }
+        Ok(state)
+    }
+
+    fn record<T>(&mut self, res: CoreResult<T>) -> CoreResult<T> {
+        if let Err(e) = &res {
+            self.error = Some(e.to_string());
+        }
+        res
+    }
+
+    pub fn session_key(session: &Session) -> String {
+        format!("{}:{}:{}", session.id.table, session.id.chat_id, session.id.peer_uid)
+    }
+
+    fn rebuild_visible_sessions(&mut self) {
+        let kw = self.session_filter.trim().to_lowercase();
+        self.sessions = self.all_sessions.iter()
+            .filter(|s| {
+                if let Some(k) = self.kind_filter {
+                    if s.kind != k { return false; }
+                }
+                if kw.is_empty() { return true; }
+                s.title.to_lowercase().contains(&kw)
+                    || s.id.peer_uid.to_lowercase().contains(&kw)
+                    || s.id.peer_qq.to_string().contains(&kw)
+                    || s.id.chat_id.to_string().contains(&kw)
+            })
+            .cloned()
+            .collect();
+    }
+
+    pub fn refresh_sessions(&mut self) -> CoreResult<()> {
+        let res = self.refresh_sessions_inner();
+        self.record(res)
+    }
+
+    fn refresh_sessions_inner(&mut self) -> CoreResult<()> {
+        let db = self.db.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+        let all = db.list_sessions()?;
+        self.all_sessions = all;
+        self.rebuild_visible_sessions();
+        if let Some(sel) = self.selected.clone() {
+            if let Some(fresh) = self.all_sessions.iter().find(|s| same_session(s, &sel)) {
+                self.selected = Some(fresh.clone());
+            } else {
+                self.selected = None;
+                self.messages.clear();
+                self.has_more_older = false;
+                self.has_more_newer = false;
+            }
+        }
+        self.status = format!("已刷新会话列表（{} 个会话）", self.all_sessions.len());
+        Ok(())
+    }
+
+    pub fn set_session_filter(&mut self, text: &str) {
+        self.session_filter = text.to_string();
+        self.rebuild_visible_sessions();
+    }
+
+    pub fn set_kind_filter(&mut self, kind: Option<SessionKind>) {
+        self.kind_filter = kind;
+        self.rebuild_visible_sessions();
+    }
+
+    pub fn select_index(&mut self, index: usize) -> CoreResult<()> {
+        let Some(s) = self.sessions.get(index).cloned() else {
+            self.error = Some(format!("会话索引越界: {}", index));
+            return Ok(());
+        };
+        self.select_session(s)
+    }
+
+    pub fn select_session(&mut self, session: Session) -> CoreResult<()> {
+        let res = self.select_session_inner(session);
+        self.record(res)
+    }
+
+    fn select_session_inner(&mut self, session: Session) -> CoreResult<()> {
+        let limit = self.page_size;
+        let page = {
+            let db = self.db.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+            db.latest(&session, limit)?
+        };
+        let mut messages = page.messages;
+        self.apply_media(&mut messages);
+        self.selected = Some(session);
+        self.messages = messages;
+        self.has_more_older = page.has_more;
+        self.has_more_newer = false;
+        self.damaged = page.damaged;
+        self.search_results.clear();
+        self.loading = false;
+        self.status = format!("已载入 {} 条消息", self.messages.len());
+        Ok(())
+    }
+
+    pub fn load_older(&mut self) -> CoreResult<usize> {
+        let res = self.load_older_inner();
+        self.record(res)
+    }
+
+    fn load_older_inner(&mut self) -> CoreResult<usize> {
+        if !self.has_more_older || self.messages.is_empty() { return Ok(0); }
+        let session = self.selected.clone().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
+        let first = self.messages.first().unwrap();
+        let cursor = Cursor { time: first.time, seq: first.seq, msg_id: first.msg_id };
+        let limit = self.page_size;
+        let mut page = {
+            let db = self.db.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+            db.before(&session, &cursor, limit)?
+        };
+        self.apply_media(&mut page.messages);
+        let added = page.messages.len();
+        self.has_more_older = page.has_more;
+        self.damaged |= page.damaged;
+        let existing: HashSet<i64> = self.messages.iter().map(|m| m.msg_id).collect();
+        let older: Vec<Message> = page.messages.into_iter().filter(|m| !existing.contains(&m.msg_id)).collect();
+        if !older.is_empty() {
+            let current = std::mem::take(&mut self.messages);
+            self.messages = older;
+            self.messages.extend(current);
+        }
+        self.status = format!("已加载更早消息 +{}（共 {} 条）", added, self.messages.len());
+        Ok(added)
+    }
+
+    pub fn load_newer(&mut self) -> CoreResult<usize> {
+        let res = self.load_newer_inner();
+        self.record(res)
+    }
+
+    fn load_newer_inner(&mut self) -> CoreResult<usize> {
+        if !self.has_more_newer || self.messages.is_empty() { return Ok(0); }
+        let session = self.selected.clone().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
+        let last = self.messages.last().unwrap();
+        let cursor = Cursor { time: last.time, seq: last.seq, msg_id: last.msg_id };
+        let limit = self.page_size;
+        let mut page = {
+            let db = self.db.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+            db.after(&session, &cursor, limit)?
+        };
+        self.apply_media(&mut page.messages);
+        let added = page.messages.len();
+        self.has_more_newer = page.has_more && added > 0;
+        self.damaged |= page.damaged;
+        let existing: HashSet<i64> = self.messages.iter().map(|m| m.msg_id).collect();
+        for m in page.messages {
+            if !existing.contains(&m.msg_id) {
+                self.messages.push(m);
+            }
+        }
+        self.status = format!("已加载更新消息 +{}（共 {} 条）", added, self.messages.len());
+        Ok(added)
+    }
+
+    pub fn jump_to_time(&mut self, timestamp: i64) -> CoreResult<()> {
+        let res = self.jump_to_time_inner(timestamp);
+        self.record(res)
+    }
+
+    fn jump_to_time_inner(&mut self, timestamp: i64) -> CoreResult<()> {
+        let session = self.selected.clone().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
+        let limit = self.page_size;
+        let result = {
+            let db = self.db.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+            let mut page = db.around_time(&session, timestamp, limit)?;
+            let has_newer = if let Some(last) = page.messages.last() {
+                let c = Cursor { time: last.time, seq: last.seq, msg_id: last.msg_id };
+                !db.after(&session, &c, 1)?.messages.is_empty()
+            } else { false };
+            page.has_more &= page.messages.len() >= limit;
+            (page, has_newer)
+        };
+        let (mut page, has_newer) = result;
+        self.apply_media(&mut page.messages);
+        self.messages = page.messages;
+        self.has_more_older = page.has_more;
+        self.has_more_newer = has_newer;
+        self.damaged = page.damaged;
+        self.status = format!("已跳转到时间点 {}（{} 条）", timestamp, self.messages.len());
+        Ok(())
+    }
+
+    /// 在当前会话按关键词/发送者/时间范围搜索（同步；大库建议在后台线程调用）。
+    pub fn search_current_with(&mut self, filter: &SearchFilter, limit: usize) -> CoreResult<usize> {
+        let res = self.search_current_inner(filter.clone(), limit);
+        self.record(res)
+    }
+
+    fn search_current_inner(&mut self, filter: SearchFilter, limit: usize) -> CoreResult<usize> {
+        let session = self.selected.clone().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
+        let mut hits = {
+            let db = self.db.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+            db.search_session(&session, &filter, limit)?
+        };
+        self.apply_media(&mut hits);
+        let n = hits.len();
+        self.search_results = hits;
+        self.status = format!("搜索完成，命中 {} 条", n);
+        Ok(n)
+    }
+
+    pub fn search_current(&mut self, keyword: &str, limit: usize) -> CoreResult<usize> {
+        self.search_query = keyword.to_string();
+        let filter = SearchFilter { keyword: Some(keyword.to_string()), ..Default::default() };
+        self.search_current_with(&filter, limit)
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.search_results.clear();
+    }
+
+    /// 打开/创建本地 FTS5 搜索缓存。
+    pub fn open_search_cache(&mut self, path: &Path) -> CoreResult<()> {
+        let res = SearchCache::open(path).map(|c| { self.search_cache = Some(c); });
+        self.record(res)
+    }
+
+    /// 将当前数据库增量同步到搜索缓存（大库应在后台线程调用）。
+    pub fn sync_search_cache(&mut self, options: &CacheBuildOptions) -> CoreResult<CacheBuildStats> {
+        let res = (|| {
+            let db = self.db.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开数据库".into()))?;
+            let cache = self.search_cache.as_mut().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开搜索缓存".into()))?;
+            cache.sync_db(db, options)
+        })();
+        self.record(res)
+    }
+
+    /// 在本地搜索缓存中检索，结果存入 `cache_results`。
+    pub fn search_cached(&mut self, query: &str, filter: &CacheSearchFilter, limit: usize) -> CoreResult<usize> {
+        let res = (|| {
+            let cache = self.search_cache.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未打开搜索缓存".into()))?;
+            cache.search(query, filter, limit)
+        })();
+        match res {
+            Ok(hits) => {
+                let n = hits.len();
+                self.cache_results = hits;
+                self.status = format!("缓存搜索完成，命中 {} 条", n);
+                Ok(n)
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    pub fn clear_cache_results(&mut self) {
+        self.cache_results.clear();
+    }
+
+    pub fn refresh_stats(&mut self) -> Option<DbStats> {
+        let stats = self.db.as_ref().map(|db| db.stats());
+        self.stats = stats.clone();
+        stats
+    }
+
+    pub fn export_html(&self, path: &Path, mhtml: bool) -> CoreResult<()> {
+        let session = self.selected.as_ref().ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
+        if mhtml {
+            export_mhtml_file(path, session, &self.messages)
+        } else {
+            export_html_file(path, session, &self.messages)
+        }
+    }
+
+    fn apply_media(&self, messages: &mut [Message]) {
+        if !self.show_media { return; }
+        if let Some(idx) = self.media_index.as_ref() {
+            for m in messages.iter_mut() {
+                apply_media_index(m, idx);
+            }
+        }
+    }
+}

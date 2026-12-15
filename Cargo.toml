@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/qq-core", "crates/qq-cli", "crates/qq-ui"]
+default-members = ["crates/qq-core", "crates/qq-cli"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+description = "QQNT 聊天记录只读查看器（nt_msg.db）"

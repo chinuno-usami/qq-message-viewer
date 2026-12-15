@@ -1,0 +1,9 @@
+[package]
+name = "qq-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qq-core = { path = "../qq-core" }
+serde_json = "1"

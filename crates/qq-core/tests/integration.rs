@@ -1,0 +1,496 @@
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aes::cipher::{BlockEncrypt, KeyInit};
+use aes::Aes256;
+use qq_core::error::CoreError;
+use qq_core::key_provider::{derive_enc_key, pbkdf2_hmac_sha512, Passphrase};
+use qq_core::model::{Segment, SessionKind};
+use qq_core::nt_db::{NtDatabase, SearchFilter};
+use qq_core::nt_sqlcipher::{CIPHER_PAGE_SIZE, NT_HEADER_LEN};
+use qq_core::search_cache::{CacheBuildOptions, CacheSearchFilter, SearchCache};
+use rusqlite::Connection;
+use sha1::{Digest, Sha1};
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("qq-core-test-{}-{}-{}", tag, std::process::id(), nanos));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn varint(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 { b |= 0x80; }
+        out.push(b);
+        if v == 0 { break; }
+    }
+    out
+}
+fn f_varint(num: u32, v: u64) -> Vec<u8> {
+    let mut out = varint(((num as u64) << 3) | 0);
+    out.extend(varint(v));
+    out
+}
+fn f_bytes(num: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = varint(((num as u64) << 3) | 2);
+    out.extend(varint(data.len() as u64));
+    out.extend_from_slice(data);
+    out
+}
+fn content_text(s: &str) -> Vec<u8> {
+    let mut c = f_varint(45001, 1);
+    c.extend(f_varint(45002, 1));
+    c.extend(f_bytes(45101, s.as_bytes()));
+    c
+}
+fn msg_body_text(s: &str) -> Vec<u8> {
+    f_bytes(40800, &content_text(s))
+}
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE c2c_msg_table(
+  [40001] INTEGER PRIMARY KEY,
+  [40002] INTEGER,[40003] INTEGER,[40010] INTEGER,[40011] INTEGER,
+  [40012] INTEGER,[40013] INTEGER,[40020] TEXT,[40026] INTEGER,[40021] TEXT,
+  [40027] INTEGER,[40040] INTEGER,[40041] INTEGER,[40050] INTEGER,[40052] INTEGER,
+  [40090] TEXT,[40093] TEXT,[40800] BLOB,[40900] BLOB,[40105] INTEGER,
+  [40005] INTEGER,[40058] INTEGER,[40006] INTEGER,[40100] INTEGER,
+  [40600] BLOB,[40060] INTEGER,[40850] INTEGER,[40851] INTEGER,
+  [40601] BLOB,[40801] BLOB,[40605] BLOB,[40030] INTEGER,[40033] INTEGER,
+  [40062] BLOB,[40083] INTEGER,[40084] INTEGER,[40008] INTEGER,[40009] INTEGER
+);
+CREATE INDEX c2c_msg_table_idx40027_40050 ON c2c_msg_table([40027],[40050]);
+CREATE TABLE group_msg_table(
+  [40001] INTEGER PRIMARY KEY,
+  [40002] INTEGER,[40003] INTEGER,[40010] INTEGER,[40011] INTEGER,
+  [40012] INTEGER,[40013] INTEGER,[40020] TEXT,[40026] INTEGER,[40021] TEXT,
+  [40027] INTEGER,[40040] INTEGER,[40041] INTEGER,[40050] INTEGER,[40052] INTEGER,
+  [40090] TEXT,[40093] TEXT,[40800] BLOB,[40900] BLOB,[40105] INTEGER,
+  [40005] INTEGER,[40058] INTEGER,[40006] INTEGER,[40100] INTEGER,
+  [40600] BLOB,[40060] INTEGER,[40850] INTEGER,[40851] INTEGER,
+  [40601] BLOB,[40801] BLOB,[40605] BLOB,[40030] INTEGER,[40033] INTEGER,
+  [40062] BLOB,[40083] INTEGER,[40084] INTEGER,[40008] INTEGER,[40009] INTEGER
+);
+CREATE INDEX group_msg_table_idx40027_40003 ON group_msg_table([40027],[40003]);
+CREATE TABLE dataline_msg_table(
+  [40001] INTEGER PRIMARY KEY,[40003] INTEGER,[40010] INTEGER,[40011] INTEGER,
+  [40020] TEXT,[40021] TEXT,[40027] INTEGER,[40030] INTEGER,[40033] INTEGER,
+  [40050] INTEGER,[40058] INTEGER,[40090] TEXT,[40093] TEXT,[40800] BLOB
+);
+CREATE TABLE recent_contact_v3_table([40021] TEXT,[40094] TEXT,[40050] INTEGER);
+"#;
+
+fn insert_msg(conn: &Connection, table: &str, id: i64, seq: i64, chat_id: i64, peer_uid: &str, sender_uid: &str, sender_qq: i64, peer_qq: i64, time: i64, outer: i64, card: &str, name: &str, blob: Option<&[u8]>) {
+    let chat_type = if table == "group_msg_table" { 2 } else { 1 };
+    let sql = format!("INSERT INTO {table} ([40001],[40003],[40010],[40011],[40020],[40021],[40027],[40030],[40033],[40050],[40058],[40090],[40093],[40800]) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)");
+    conn.execute(&sql, rusqlite::params![
+        id, seq, chat_type, outer, sender_uid, peer_uid, chat_id, peer_qq, sender_qq, time,
+        time / 86400 * 86400, card, name, blob
+    ]).unwrap();
+}
+
+fn build_aux(dir: &Path) {
+    let p = dir.join("profile_info.db");
+    let conn = Connection::open(&p).unwrap();
+    conn.execute_batch("CREATE TABLE profile_info_v6([1000] TEXT PRIMARY KEY,[1001] TEXT,[1002] INTEGER,[20002] TEXT,[20009] TEXT);").unwrap();
+    conn.execute("INSERT INTO profile_info_v6 VALUES ('u_alice','a',1001,'AliceNick','阿丽丝备注')", []).unwrap();
+    conn.execute("INSERT INTO profile_info_v6 VALUES ('u_bob','b',1002,'BobNick','')", []).unwrap();
+    conn.execute("INSERT INTO profile_info_v6 VALUES ('u_me','me',1,'我自己','')", []).unwrap();
+    drop(conn);
+
+    let g = dir.join("group_info.db");
+    let conn = Connection::open(&g).unwrap();
+    conn.execute_batch("CREATE TABLE group_list([60001] INTEGER PRIMARY KEY,[60007] TEXT,[60026] TEXT);").unwrap();
+    conn.execute("INSERT INTO group_list VALUES (5001,'测试群','')", []).unwrap();
+    conn.execute_batch("CREATE TABLE group_member3([60001] INTEGER,[1000] TEXT,[64003] TEXT,[20002] TEXT,[1002] INTEGER);").unwrap();
+    conn.execute("INSERT INTO group_member3 VALUES (5001,'u_alice','群名片A','AliceNick',1001)", []).unwrap();
+    drop(conn);
+}
+
+fn build_small_db(dir: &Path) -> PathBuf {
+    build_aux(dir);
+    let db_path = dir.join("nt_msg.db");
+    let conn = Connection::open(&db_path).unwrap();
+    // SQLCipher 4 每页保留 48 字节；真实库的明文页同样带 reserve，页 1 头部记录保留区大小。
+    unsafe {
+        let mut n: i32 = 48;
+        let rc = rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            b"main\0".as_ptr() as *const _,
+            38, // SQLITE_FCNTL_RESERVE_BYTES
+            &mut n as *mut _ as *mut _,
+        );
+        assert_eq!(rc, 0, "set reserve bytes failed");
+    }
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    // c2c: self u_me appears across 3 peers => heuristic picks u_me/qq=1
+    insert_msg(&conn, "c2c_msg_table", 1, 1, 10, "u_alice", "u_me", 1, 1001, 1000, 2, "", "我自己", Some(&msg_body_text("hello alice")));
+    insert_msg(&conn, "c2c_msg_table", 2, 2, 10, "u_alice", "u_alice", 1001, 1001, 2000, 2, "", "Alice", Some(&msg_body_text("alice reply 你好")));
+    insert_msg(&conn, "c2c_msg_table", 3, 3, 10, "u_alice", "u_me", 1, 1001, 3000, 2, "", "我自己", Some(&msg_body_text("third")));
+    insert_msg(&conn, "c2c_msg_table", 4, 1, 11, "u_bob", "u_me", 1, 1002, 1100, 2, "", "我自己", Some(&msg_body_text("hi bob")));
+    insert_msg(&conn, "c2c_msg_table", 5, 1, 12, "u_carol", "u_me", 1, 1003, 1200, 2, "", "我自己", Some(&msg_body_text("hi carol")));
+    // malformed + unknown + empty
+    insert_msg(&conn, "c2c_msg_table", 6, 4, 10, "u_alice", "u_alice", 1001, 1001, 4000, 2, "", "Alice", Some(&[0x80, 0x80]));
+    insert_msg(&conn, "c2c_msg_table", 7, 5, 10, "u_alice", "u_alice", 1001, 1001, 5000, 2, "", "Alice", Some(&f_bytes(40800, &{ let mut c = f_varint(45002, 99); c.extend(f_bytes(99999, b"raw")); c })));
+    insert_msg(&conn, "c2c_msg_table", 8, 6, 10, "u_alice", "u_alice", 1001, 1001, 6000, 1, "", "Alice", None);
+    // group
+    let group_body = {
+        let mut c = f_varint(45002, 1);
+        c.extend(f_bytes(45101, "群消息内容 hello".as_bytes()));
+        f_bytes(40800, &c)
+    };
+    insert_msg(&conn, "group_msg_table", 100, 10, 5001, "5001", "u_alice", 1001, 5001, 7000, 2, "", "Alice", Some(&group_body));
+    insert_msg(&conn, "group_msg_table", 101, 20, 5001, "5001", "u_me", 1, 5001, 8000, 2, "", "我自己", Some(&msg_body_text("我在群里")));
+    // recent title for u_carol fallback
+    conn.execute("INSERT INTO recent_contact_v3_table VALUES ('u_carol','卡罗尔备注',1250)", []).unwrap();
+    drop(conn);
+    db_path
+}
+
+#[test]
+fn sessions_titles_paging_and_aux() {
+    let dir = temp_dir("small");
+    let db_path = build_small_db(&dir);
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    assert_eq!(db.self_uid.as_deref(), Some("u_me"));
+    assert_eq!(db.self_uin, Some(1));
+
+    let sessions = db.list_sessions().unwrap();
+    assert_eq!(sessions.iter().filter(|s| s.kind == SessionKind::C2c).count(), 3);
+    assert_eq!(sessions.iter().filter(|s| s.kind == SessionKind::Group).count(), 1);
+    let alice = sessions.iter().find(|s| s.id.table == "c2c_msg_table" && s.id.chat_id == 10).unwrap();
+    assert_eq!(alice.title, "阿丽丝备注");
+    assert_eq!(alice.msg_count, 6);
+    let bob = sessions.iter().find(|s| s.id.chat_id == 11).unwrap();
+    assert_eq!(bob.title, "BobNick");
+    let carol = sessions.iter().find(|s| s.id.chat_id == 12).unwrap();
+    assert_eq!(carol.title, "卡罗尔备注");
+    let group = sessions.iter().find(|s| s.kind == SessionKind::Group).unwrap();
+    assert_eq!(group.id.chat_id, 5001);
+    assert_eq!(group.title, "测试群");
+    assert_eq!(group.msg_count, 2);
+
+    // paging ascending, latest 02
+    let page = db.latest(alice, 2).unwrap();
+    assert_eq!(page.messages.len(), 2);
+    assert!(page.has_more);
+    assert_eq!(page.messages[0].msg_id, 7);
+    assert_eq!(page.messages[1].msg_id, 8);
+    // damaged / unknown / empty decode
+    assert!(matches!(page.messages[0].segments[0], Segment::Unknown { content_type: 99, .. }));
+    assert!(page.messages[1].segments.is_empty());
+    // reply with malformed in middle: fetch before id7 => id6 corrupt
+    let before = db.before(alice, &qq_core::nt_db::Cursor { time: 6000, seq: 6, msg_id: 8 }, 3).unwrap();
+    assert_eq!(before.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![3, 6, 7]);
+    assert!(matches!(before.messages[1].segments[0], Segment::Corrupted { msg_id: 6 }));
+    // direction
+    let self_msg = page.messages[1].clone();
+    assert!(!self_msg.is_self);
+    let first = db.latest(alice, 1).unwrap(); // id8
+    assert!(!first.messages[0].is_self);
+    let older = db.before(alice, &qq_core::nt_db::Cursor { time: 2000, seq: 2, msg_id: 2 }, 1).unwrap();
+    assert_eq!(older.messages[0].msg_id, 1);
+    assert!(older.messages[0].is_self);
+    let after = db.after(alice, &qq_core::nt_db::Cursor { time: 2000, seq: 2, msg_id: 2 }, 2).unwrap();
+    assert_eq!(after.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![3, 6]);
+
+    // group member card from aux
+    let gpage = db.latest(group, 5).unwrap();
+    assert_eq!(gpage.messages.len(), 2);
+    assert_eq!(gpage.messages[0].sender_card, "群名片A");
+    assert_eq!(gpage.messages[0].sender_name, "Alice");
+    assert!(gpage.messages[1].is_self);
+
+    // search + sender filter
+    let filter = SearchFilter { keyword: Some("alice".into()), ..Default::default() };
+    let hits = db.search_session(alice, &filter, 10).unwrap();
+    assert_eq!(hits.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2, 1]);
+    let filter = SearchFilter { sender_uid: Some("u_alice".into()), keyword: Some("你好".into()), ..Default::default() };
+    let hits = db.search_session(alice, &filter, 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].msg_id, 2);
+
+    // around_time
+    let ar = db.around_time(alice, 2500, 2).unwrap();
+    assert_eq!(ar.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![1, 2]);
+
+    // stats
+    let st = db.stats();
+    assert_eq!(st.sessions_c2c, 3);
+    assert_eq!(st.sessions_group, 1);
+    assert_eq!(st.aux_profiles, 3);
+    assert_eq!(st.aux_groups, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hot_wal_is_rejected_not_ignored() {
+    let dir = temp_dir("wal");
+    let db_path = build_small_db(&dir);
+    let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+    std::fs::write(&wal, b"fake-wal-bytes").unwrap();
+    let err = match NtDatabase::open(&db_path, None) {
+        Ok(_) => panic!("expected HotWal error"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, CoreError::HotWal { .. }), "got {:?}", err);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_page_tolerant_paging() {
+    let dir = temp_dir("corrupt");
+    let auxdir = dir.clone();
+    build_aux(&auxdir);
+    let db_path = dir.join("nt_msg.db");
+    let conn = Connection::open(&db_path).unwrap();
+    // SQLCipher 4 每页保留 48 字节；真实库的明文页同样带 reserve，页 1 头部记录保留区大小。
+    unsafe {
+        let mut n: i32 = 48;
+        let rc = rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            b"main\0".as_ptr() as *const _,
+            38, // SQLITE_FCNTL_RESERVE_BYTES
+            &mut n as *mut _ as *mut _,
+        );
+        assert_eq!(rc, 0, "set reserve bytes failed");
+    }
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    conn.pragma_update(None, "page_size", 4096).unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    let payload = "x".repeat(200);
+    let body = msg_body_text(&payload);
+    for i in 1..=800i64 {
+        insert_msg(&conn, "c2c_msg_table", i, i, 77, "u_alice", if i % 3 == 0 { "u_me" } else { "u_alice" }, if i % 3 == 0 { 1 } else { 1001 }, 1001, 1000 + i * 10, 2, "", "Alice", Some(&body));
+    }
+    conn.execute_batch("COMMIT").unwrap();
+    conn.execute("INSERT INTO c2c_msg_table ([40001],[40003],[40010],[40011],[40020],[40021],[40027],[40030],[40033],[40050],[40058],[40090],[40093],[40800]) SELECT 9000,1,1,2,'u_me','u_bob',78,1002,1,2000,0,'','',NULL", []).unwrap();
+    conn.execute("INSERT INTO c2c_msg_table ([40001],[40003],[40010],[40011],[40020],[40021],[40027],[40030],[40033],[40050],[40058],[40090],[40093],[40800]) SELECT 9001,1,1,2,'u_me','u_carol',79,1003,1,2100,0,'','',NULL", []).unwrap();
+    // find a leaf page of c2c_msg_table via dbstat
+    let leaf: i64 = conn.query_row(
+        "SELECT pageno FROM dbstat WHERE name='c2c_msg_table' AND pagetype='leaf' ORDER BY pageno LIMIT 1 OFFSET 1",
+        [],
+        |r| r.get(0),
+    ).unwrap();
+    drop(conn);
+    // corrupt (zero) that leaf page
+    {
+        let mut f = OpenOptions::new().read(true).write(true).open(&db_path).unwrap();
+        f.seek(SeekFrom::Start(((leaf - 1) * 4096) as u64)).unwrap();
+        let zeros = vec![0u8; 4096];
+        f.write_all(&zeros).unwrap();
+        f.sync_all().unwrap();
+    }
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    let sessions = db.list_sessions().unwrap();
+    let target = sessions.iter().find(|s| s.id.chat_id == 77).unwrap().clone();
+    let mut cursor: Option<qq_core::nt_db::Cursor> = None;
+    let mut total = 0usize;
+    let mut damaged = false;
+    for _ in 0..20 {
+        let page = match &cursor {
+            None => db.latest(&target, 100).unwrap(),
+            Some(c) => db.before(&target, c, 100).unwrap(),
+        };
+        if page.messages.is_empty() { break; }
+        damaged |= page.damaged;
+        total += page.messages.len();
+        let first = page.messages.first().unwrap();
+        cursor = Some(qq_core::nt_db::Cursor { time: first.time, seq: first.seq, msg_id: first.msg_id });
+        if !page.has_more && !page.damaged { break; }
+    }
+    assert!(damaged, "expected corrupt page to be detected and tolerated");
+    assert!(total > 100 && total <= 800, "readable messages={}", total);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------- synthetic SQLCipher 4 encryption for end-to-end decrypt test ----------
+
+fn hmac_sha1(key: &[u8], ct: &[u8], iv: &[u8], pgno: u32) -> [u8; 20] {
+    let mut k = [0u8; 64];
+    k[..key.len()].copy_from_slice(key);
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 { ipad[i] = k[i] ^ 0x36; opad[i] = k[i] ^ 0x5c; }
+    let mut inner = Sha1::new();
+    inner.update(ipad); inner.update(ct); inner.update(iv); inner.update(pgno.to_le_bytes());
+    let inner = inner.finalize();
+    let mut outer = Sha1::new();
+    outer.update(opad); outer.update(inner);
+    let out = outer.finalize();
+    let mut arr = [0u8; 20];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+    let cipher = Aes256::new_from_slice(key).unwrap();
+    let mut out = Vec::with_capacity(plain.len());
+    let mut prev = *iv;
+    for chunk in plain.chunks_exact(16) {
+        let mut block = [0u8; 16];
+        for i in 0..16 { block[i] = chunk[i] ^ prev[i]; }
+        let ga = aes::cipher::generic_array::GenericArray::from_mut_slice(&mut block);
+        cipher.encrypt_block(ga);
+        out.extend_from_slice(&block);
+        prev = block;
+    }
+    out
+}
+
+fn encrypt_nt_db(plain_path: &Path, out_path: &Path, pass: &[u8]) {
+    let mut plain = Vec::new();
+    std::fs::File::open(plain_path).unwrap().read_to_end(&mut plain).unwrap();
+    assert_eq!(plain.len() % CIPHER_PAGE_SIZE, 0);
+    assert_eq!(&plain[..16], b"SQLite format 3\0");
+    let salt = [0x5au8; 16];
+    let enc_key = derive_enc_key(pass, &salt);
+    let mut salt_hmac = salt;
+    for b in salt_hmac.iter_mut() { *b ^= 0x3a; }
+    let hk = pbkdf2_hmac_sha512(&enc_key, &salt_hmac, 2, 32);
+    let mut hmac_key = [0u8; 32];
+    hmac_key.copy_from_slice(&hk[..32]);
+    let mut out = vec![0u8; NT_HEADER_LEN as usize];
+    // 1024 字节自定义头（样本为任意格式，这里填 0）
+    for (idx, page) in plain.chunks(CIPHER_PAGE_SIZE).enumerate() {
+        let pgno = (idx + 1) as u32;
+        let iv = [(pgno as u8).wrapping_mul(7); 16];
+        let (ct, mut raw) = if pgno == 1 {
+            let ct = cbc_encrypt(&enc_key, &iv, &page[16..CIPHER_PAGE_SIZE - 48]);
+            (ct, salt.to_vec())
+        } else {
+            (cbc_encrypt(&enc_key, &iv, &page[..CIPHER_PAGE_SIZE - 48]), Vec::new())
+        };
+        raw.extend_from_slice(&ct);
+        raw.extend_from_slice(&iv);
+        let mac = hmac_sha1(&hmac_key, &ct, &iv, pgno);
+        raw.extend_from_slice(&mac);
+        raw.extend_from_slice(&[0u8; 12]);
+        assert_eq!(raw.len(), CIPHER_PAGE_SIZE);
+        out.extend_from_slice(&raw);
+    }
+    std::fs::write(out_path, out).unwrap();
+}
+
+#[test]
+fn encrypted_db_open_and_wrong_key() {
+    let dir = temp_dir("enc");
+    let plain = build_small_db(&dir);
+    let enc = dir.join("nt_enc.db");
+    let pass = Passphrase::from_input("00112233445566778899aabbccddeeff").unwrap();
+    encrypt_nt_db(&plain, &enc, pass.as_slice());
+
+    // plain file must not start with sqlite magic
+    let mut head = [0u8; 16];
+    std::fs::File::open(&enc).unwrap().read_exact(&mut head).unwrap();
+    assert_ne!(&head, b"SQLite format 3\0");
+
+    {
+        let mut f = std::fs::File::open(&enc).unwrap();
+        f.seek(SeekFrom::Start(NT_HEADER_LEN as u64)).unwrap();
+        let mut rawp = vec![0u8; CIPHER_PAGE_SIZE];
+        f.read_exact(&mut rawp).unwrap();
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&rawp[..16]);
+        let dec = qq_core::nt_sqlcipher::PageDecryptor::new(pass.as_slice(), salt);
+        let got = dec.decrypt_page(1, &rawp).unwrap();
+        let plain_bytes = std::fs::read(&plain).unwrap();
+        assert_eq!(&got[..], &plain_bytes[..CIPHER_PAGE_SIZE], "decrypted page1 mismatch");
+    }
+    let db = NtDatabase::open(&enc, Some(&pass)).unwrap();
+    let sessions = db.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 4);
+    let alice = sessions.iter().find(|s| s.id.chat_id == 10).unwrap();
+    assert_eq!(alice.title, "阿丽丝备注");
+    let page = db.latest(alice, 2).unwrap();
+    assert_eq!(page.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![7, 8]);
+
+    // wrong key
+    let wrong = Passphrase::from_input("ffffffffffffffffffffffffffffffff").unwrap();
+    let err = match NtDatabase::open(&enc, Some(&wrong)) { Ok(_) => panic!("expected wrong key error"), Err(e) => e };
+    assert!(matches!(err, CoreError::WrongKey(_)), "got {:?}", err);
+    // missing key
+    let err = match NtDatabase::open(&enc, None) { Ok(_) => panic!("expected missing key error"), Err(e) => e };
+    assert!(matches!(err, CoreError::MissingKey { .. }), "got {:?}", err);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn search_cache_fts_incremental_and_resume() {
+    let dir = temp_dir("cache");
+    let db_path = build_small_db(&dir);
+    let cache_path = dir.join("cache.sqlite");
+    let mut cache = SearchCache::open(&cache_path).unwrap();
+    let db = NtDatabase::open(&db_path, None).unwrap();
+
+    // 首次全量同步
+    let opts = CacheBuildOptions::new();
+    let build = cache.sync_db(&db, &opts).unwrap();
+    assert_eq!(build.messages_added, 10, "stats={:?}", cache.stats());
+    assert_eq!(build.sessions_processed, 4);
+    let st = cache.stats().unwrap();
+    assert_eq!(st.messages, 10);
+    assert_eq!(st.incomplete_sessions, 0);
+
+    // 2 字中文走 LIKE fallback
+    let hits = cache.search("你好", &CacheSearchFilter::default(), 10).unwrap();
+    assert_eq!(hits.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(hits[0].text, "alice reply 你好");
+
+    // >=3 字符走 FTS5 trigram，跨会话、按时间倒序
+    let hits = cache.search("hello", &CacheSearchFilter::default(), 10).unwrap();
+    assert_eq!(hits.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![100, 1]);
+    let filter = CacheSearchFilter { table_name: Some("c2c_msg_table".into()), chat_id: Some(10), ..Default::default() };
+    let hits = cache.search("hello", &filter, 10).unwrap();
+    assert_eq!(hits.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![1]);
+    // 发送者/时间过滤
+    let filter = CacheSearchFilter {
+        sender_uid: Some("u_alice".into()),
+        min_time: Some(1500), max_time: Some(2500),
+        ..Default::default()
+    };
+    let hits = cache.search("alice", &filter, 10).unwrap();
+    assert_eq!(hits.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2]);
+    // LIKE 特殊字符不应泄漏通配符
+    assert!(cache.search("100%", &CacheSearchFilter::default(), 10).unwrap().is_empty());
+
+    // 追加新消息后增量同步只新增 1 条
+    drop(db);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        insert_msg(&conn, "c2c_msg_table", 9, 7, 10, "u_alice", "u_alice", 1001, 1001, 6500, 2, "", "Alice", Some(&msg_body_text("new message 新增")));
+    }
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    let build = cache.sync_db(&db, &opts).unwrap();
+    assert_eq!(build.messages_added, 1, "stats={:?}", cache.stats());
+    let hits = cache.search("新增", &CacheSearchFilter::default(), 10).unwrap();
+    assert_eq!(hits.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![9]);
+    drop(db);
+
+    // 中断续传：max_messages=1 首次只拉 1 条且标 incomplete，再次 sync 补齐其余
+    let mut cache2 = SearchCache::open_in_memory().unwrap();
+    let opts = CacheBuildOptions { max_messages: Some(1), max_sessions: Some(1), page_size: 1 };
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    let b1 = cache2.sync_db(&db, &opts).unwrap();
+    assert_eq!(b1.messages_added, 1);
+    assert!(b1.truncated);
+    let st = cache2.stats().unwrap();
+    assert_eq!(st.messages, 1);
+    assert_eq!(st.incomplete_sessions, 1);
+    let b2 = cache2.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+    assert_eq!(b2.messages_added, 10, "stats={:?}", cache2.stats());
+    assert_eq!(cache2.stats().unwrap().incomplete_sessions, 0);
+    assert_eq!(cache2.search("hello", &CacheSearchFilter::default(), 10).unwrap().len(), 2);
+    drop(db);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

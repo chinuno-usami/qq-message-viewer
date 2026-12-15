@@ -1,0 +1,328 @@
+//! 可选导出：独立 HTML / MHTML（图片内嵌）。不联网，只读取本地已解析的媒体路径。
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use crate::error::{CoreError, CoreResult};
+use crate::model::{Message, Segment, Session};
+
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(BASE64_TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 { out.push(BASE64_TABLE[((n >> 6) & 63) as usize] as char); } else { out.push('='); }
+        if chunk.len() > 2 { out.push(BASE64_TABLE[(n & 63) as usize] as char); } else { out.push('='); }
+    }
+    out
+}
+
+pub fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+struct Resource {
+    cid: String,
+    mime: String,
+    bytes: Vec<u8>,
+}
+
+enum MediaMode<'a> {
+    File,
+    Mhtml(&'a mut Vec<Resource>),
+}
+
+fn mime_for_ext(name: &str) -> &'static str {
+    let ext = Path::new(name).extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        _ => "application/octet-stream",
+    }
+}
+
+fn file_uri(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let mut out = String::from("file:///");
+    let trimmed = p.trim_start_matches('/');
+    for c in trimmed.chars() {
+        if c == ' ' { out.push_str("%20"); } else { out.push(c); }
+    }
+    out
+}
+
+fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String) {
+    for seg in segs {
+        match seg {
+            Segment::Text { text, .. } => {
+                let _ = write!(out, "<div class=\"text\">{}</div>", html_escape(text).replace('\n', "<br>"));
+            }
+            Segment::Image { md5, file_name, local_path, width, height, .. } => {
+                let resolved = local_path.as_deref().filter(|p| Path::new(p).is_file());
+                if let Some(path) = resolved {
+                    let name = if file_name.is_empty() { path } else { file_name.as_str() };
+                    let mime = mime_for_ext(name);
+                    if mime.starts_with("image/") {
+                        match mode {
+                            MediaMode::File => {
+                                let _ = write!(out, "<div class=\"media\"><img src=\"{}\" alt=\"{}\"{}></div>",
+                                    html_escape(&file_uri(path)),
+                                    html_escape(name),
+                                    if *width > 0 && *height > 0 { format!(" width=\"{}\" height=\"{}\" style=\"max-width:320px;height:auto\"", width.min(&320), height) } else { " style=\"max-width:320px\"".into() });
+                            }
+                            MediaMode::Mhtml(resources) => {
+                                if let Ok(bytes) = std::fs::read(path) {
+                                    let cid = format!("img{}", resources.len());
+                                    resources.push(Resource { cid: cid.clone(), mime: mime.to_string(), bytes });
+                                    let _ = write!(out, "<div class=\"media\"><img src=\"cid:{}\" alt=\"{}\" style=\"max-width:320px;height:auto\"></div>", cid, html_escape(name));
+                                } else {
+                                    let _ = write!(out, "<div class=\"placeholder\">[图片 {} 读取失败]</div>", html_escape(name));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let _ = write!(out, "<div class=\"placeholder\">[图片 {} {}x{} md5={}]</div>",
+                    html_escape(file_name), width, height, html_escape(md5));
+            }
+            Segment::File { name, size, md5, local_path, .. } => {
+                let _ = write!(out, "<div class=\"card\"><b>文件</b> {} <span class=\"meta\">{} bytes · md5={}</span>{}</div>",
+                    html_escape(name), size, html_escape(md5),
+                    local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
+            }
+            Segment::Voice { md5, file_name, duration_ms, local_path, .. } => {
+                let _ = write!(out, "<div class=\"card\"><b>语音</b> {} <span class=\"meta\">{} · md5={}</span>{}</div>",
+                    html_escape(file_name),
+                    duration_ms.map(|d| format!("{:.1}s", d as f64 / 1000.0)).unwrap_or_default(),
+                    html_escape(md5),
+                    local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
+            }
+            Segment::Video { file_name, md5, width, height, duration, local_path, .. } => {
+                let _ = write!(out, "<div class=\"card\"><b>视频</b> {} <span class=\"meta\">{}x{} · {}s · md5={}</span>{}</div>",
+                    html_escape(file_name), width, height, duration.unwrap_or(0), html_escape(md5),
+                    local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
+            }
+            Segment::Face { id, text } => {
+                let _ = write!(out, "<div class=\"card\">[QQ表情 {} {}]</div>", id, html_escape(text));
+            }
+            Segment::MarketFace { name, pack_id, .. } => {
+                let _ = write!(out, "<div class=\"card\">[商城表情 {} pack={}]</div>", html_escape(name), html_escape(pack_id));
+            }
+            Segment::Reply { target_msg_id, target_time, summary, sender_name, inner, .. } => {
+                out.push_str("<blockquote class=\"reply\">");
+                let _ = write!(out, "<div class=\"reply-head\">引用 #{} {} {}</div>", target_msg_id, fmt_time(*target_time), html_escape(sender_name));
+                if !summary.is_empty() {
+                    let _ = write!(out, "<div class=\"reply-body\">{}</div>", html_escape(summary));
+                } else {
+                    render_segments(mode, inner, out);
+                }
+                out.push_str("</blockquote>");
+            }
+            Segment::GrayTip { text } => {
+                let _ = write!(out, "<div class=\"graytip\">{}</div>", html_escape(text));
+            }
+            Segment::Forward { json } => {
+                let mut preview = json.chars().take(300).collect::<String>();
+                if json.chars().count() > 300 { preview.push('…'); }
+                let _ = write!(out, "<div class=\"card\"><b>合并转发/卡片</b><pre class=\"json\">{}</pre></div>", html_escape(&preview));
+            }
+            Segment::RichText { text } => {
+                let _ = write!(out, "<div class=\"text\">{}</div>", html_escape(text).replace('\n', "<br>"));
+            }
+            Segment::Ark { xml, name } => {
+                let brief = extract_xml_attr(xml, "brief").unwrap_or_else(|| xml.chars().take(120).collect());
+                let _ = write!(out, "<div class=\"card\"><b>卡片</b> {} <span class=\"meta\">{}</span></div>", html_escape(&brief), html_escape(name));
+            }
+            Segment::RedBag { summary } => {
+                let _ = write!(out, "<div class=\"card\"><b>红包</b> {}</div>", html_escape(summary));
+            }
+            Segment::Call { call_type, duration, summary } => {
+                let _ = write!(out, "<div class=\"card\"><b>通话</b> type={} {}s {}</div>", call_type, duration, html_escape(summary));
+            }
+            Segment::Unknown { content_type, raw_len } => {
+                let _ = write!(out, "<div class=\"placeholder\">[未知消息段 type={} {} bytes]</div>", content_type, raw_len);
+            }
+            Segment::Corrupted { msg_id } => {
+                let _ = write!(out, "<div class=\"placeholder\">[消息内容损坏 #{}]</div>", msg_id);
+            }
+        }
+    }
+}
+
+fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let pat = format!("{}=\"", attr);
+    let pos = xml.find(&pat)?;
+    let rest = &xml[pos + pat.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn render_message(mode: &mut MediaMode<'_>, m: &Message, out: &mut String) {
+    let cls = if m.is_self { "msg self" } else if m.sender_uid.is_empty() { "msg system" } else { "msg other" };
+    let who = if m.is_self {
+        "我".to_string()
+    } else if !m.sender_card.is_empty() {
+        m.sender_card.clone()
+    } else if !m.sender_name.is_empty() {
+        m.sender_name.clone()
+    } else if m.sender_qq != 0 {
+        m.sender_qq.to_string()
+    } else {
+        m.sender_uid.clone()
+    };
+    let _ = write!(out, "<div class=\"{}\"><div class=\"head\"><span class=\"who\">{}</span><span class=\"time\">{}</span><span class=\"seq\">#{}</span></div><div class=\"bubble\">",
+        cls, html_escape(&who), fmt_time(m.time), m.msg_id);
+    if m.segments.is_empty() {
+        out.push_str("<div class=\"graytip\">[空消息 / 系统占位]</div>");
+    } else {
+        render_segments(mode, &m.segments, out);
+    }
+    out.push_str("</div></div>\n");
+}
+
+const CSS: &str = r#"
+body{margin:0;background:#f2f3f5;color:#1f2329;font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+header{padding:16px 24px;background:#fff;border-bottom:1px solid #dcdfe6;position:sticky;top:0;z-index:5}
+header h1{margin:0;font-size:18px}
+header .meta{color:#86909c;font-size:12px;margin-top:4px}
+main{max-width:980px;margin:0 auto;padding:16px}
+.msg{display:flex;flex-direction:column;margin:10px 0}
+.msg.self{align-items:flex-end}
+.msg.other{align-items:flex-start}
+.msg.system{align-items:center}
+.msg .head{font-size:12px;color:#86909c;margin-bottom:2px}
+.msg .head .who{margin-right:6px;color:#4e5969}
+.msg .head .seq{display:none}
+.bubble{max-width:72%;background:#fff;border-radius:8px;padding:8px 12px;box-shadow:0 1px 2px rgba(0,0,0,.06);word-break:break-word;white-space:pre-wrap}
+.msg.self .bubble{background:#d6e4ff}
+.msg.system .bubble{background:transparent;box-shadow:none;color:#86909c;font-size:12px;max-width:90%}
+.text{line-height:1.5}
+.media{margin:4px 0}
+.media img{max-width:320px;height:auto;border-radius:6px}
+.placeholder,.card{font-size:13px;color:#4e5969;background:#f7f8fa;border:1px solid #e5e6eb;border-radius:6px;padding:6px 8px;margin:4px 0}
+.card .meta{color:#86909c;font-size:12px;margin-left:6px}
+.graytip{font-size:12px;color:#86909c;text-align:center;padding:2px 0}
+.reply{border-left:3px solid #c9cdd4;margin:4px 0;padding:4px 8px;background:#f7f8fa;color:#4e5969}
+.reply-head{font-size:12px;color:#86909c}
+.json{white-space:pre-wrap;word-break:break-all;font-size:11px;margin:4px 0 0}
+"#;
+
+fn render_document(session: &Session, messages: &[Message], mode: &mut MediaMode<'_>) -> String {
+    let mut out = String::new();
+    let _ = write!(out, "<!DOCTYPE html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head><body>\n",
+        html_escape(&session.title), CSS);
+    let _ = write!(out, "<header><h1>{}</h1><div class=\"meta\">{} · {} 条消息 · chat_id={} · 只读导出</div></header>\n<main>\n",
+        html_escape(&session.title), format!("{:?}", session.kind), messages.len(), session.id.chat_id);
+    for m in messages {
+        render_message(mode, m, &mut out);
+    }
+    out.push_str("</main></body></html>\n");
+    out
+}
+
+/// 渲染独立 HTML（媒体使用本地 file:/// 链接；在 MHTML 中会内嵌）。
+pub fn render_html(session: &Session, messages: &[Message]) -> String {
+    let mut mode = MediaMode::File;
+    render_document(session, messages, &mut mode)
+}
+
+pub fn export_html_file(path: &Path, session: &Session, messages: &[Message]) -> CoreResult<()> {
+    let html = render_html(session, messages);
+    std::fs::write(path, html.as_bytes()).map_err(CoreError::Io)
+}
+
+/// 导出 MHTML（multipart/related），把已定位到的图片以 base64 内嵌。
+pub fn export_mhtml_file(path: &Path, session: &Session, messages: &[Message]) -> CoreResult<()> {
+    let mut resources: Vec<Resource> = Vec::new();
+    let html = {
+        let mut mode = MediaMode::Mhtml(&mut resources);
+        render_document(session, messages, &mut mode)
+    };
+    let boundary = "----=_NextPart_QQ_VIEWER";
+    let mut out = String::new();
+    out.push_str("MIME-Version: 1.0\r\n");
+    let _ = write!(out, "Content-Type: multipart/related; boundary=\"{}\"; type=\"text/html\"\r\n\r\n", boundary);
+    let _ = write!(out, "--{}\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 8bit\r\nContent-Location: https://qq-viewer.local/index.html\r\n\r\n", boundary);
+    out.push_str(&html);
+    out.push_str("\r\n");
+    for r in &resources {
+        let _ = write!(out, "--{}\r\nContent-Type: {}\r\nContent-Transfer-Encoding: base64\r\nContent-Location: cid:{}\r\n\r\n", boundary, r.mime, r.cid);
+        let encoded = base64_encode(&r.bytes);
+        for chunk in encoded.as_bytes().chunks(76) {
+            out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+            out.push_str("\r\n");
+        }
+        out.push_str("\r\n");
+    }
+    let _ = write!(out, "--{}--\r\n", boundary);
+    std::fs::write(path, out.as_bytes()).map_err(CoreError::Io)
+}
+
+fn fmt_time(ts: i64) -> String {
+    if ts <= 0 { return "-".into(); }
+    let secs = ts + 8 * 3600;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if mo <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, mo, d, h, m, s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_basic() {
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_encode(b"Ma"), "TWE=");
+        assert_eq!(base64_encode(b""), "");
+    }
+
+    #[test]
+    fn html_escapes_and_renders() {
+        let sid = crate::model::SessionId { table: "c2c_msg_table".into(), chat_id: 1, peer_uid: "u".into(), peer_qq: 2 };
+        let session = Session { id: sid.clone(), kind: crate::model::SessionKind::C2c, title: "<聊天>".into(), last_msg_time: 0, last_msg_id: 0, msg_count: 1, damaged: false };
+        let msg = Message {
+            msg_id: 1, seq: 1, session: sid, time: 1700000000, date_bucket: 0,
+            sender_uid: "u_x".into(), sender_qq: 2, sender_name: "a<b".into(), sender_card: String::new(),
+            is_self: false, outer_type: 2, chat_type: 1,
+            segments: vec![Segment::Text { text: "hi <script>\nline2".into(), at_qq: None, at_uid: None }],
+        };
+        let html = render_html(&session, &[msg]);
+        assert!(html.contains("&lt;聊天&gt;"));
+        assert!(html.contains("hi &lt;script&gt;<br>line2"));
+        assert!(!html.contains("<script>"));
+    }
+}

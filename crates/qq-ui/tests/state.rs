@@ -1,0 +1,138 @@
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use qq_core::model::SessionKind;
+use qq_core::nt_db::SearchFilter;
+use qq_core::search_cache::{CacheBuildOptions, CacheSearchFilter};
+use qq_ui::UiState;
+use rusqlite::Connection;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("qq-ui-test-{}-{}-{}", tag, std::process::id(), nanos));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+fn varint(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 { b |= 0x80; }
+        out.push(b);
+        if v == 0 { break; }
+    }
+    out
+}
+fn f_varint(num: u32, v: u64) -> Vec<u8> { let mut o = varint(((num as u64) << 3) | 0); o.extend(varint(v)); o }
+fn f_bytes(num: u32, data: &[u8]) -> Vec<u8> { let mut o = varint(((num as u64) << 3) | 2); o.extend(varint(data.len() as u64)); o.extend_from_slice(data); o }
+fn body_text(s: &str) -> Vec<u8> {
+    let mut c = f_varint(45002, 1);
+    c.extend(f_bytes(45101, s.as_bytes()));
+    f_bytes(40800, &c)
+}
+
+fn build_db(dir: &Path) -> PathBuf {
+    let path = dir.join("nt_msg.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(r#"
+CREATE TABLE c2c_msg_table(
+  [40001] INTEGER PRIMARY KEY,
+  [40003] INTEGER,[40010] INTEGER,[40011] INTEGER,
+  [40020] TEXT,[40021] TEXT,[40027] INTEGER,[40030] INTEGER,
+  [40033] INTEGER,[40050] INTEGER,[40058] INTEGER,
+  [40090] TEXT,[40093] TEXT,[40800] BLOB
+);
+CREATE INDEX c2c_msg_table_idx40027_40050 ON c2c_msg_table([40027],[40050]);
+"#).unwrap();
+    let insert = "INSERT INTO c2c_msg_table VALUES (?1,?2,1,2,?3,?4,?5,?6,?7,?8,?9,'',?10,?11)";
+    for i in 1..=5i64 {
+        let sender = if i % 2 == 1 { "u_me" } else { "u_alice" };
+        let qq = if i % 2 == 1 { 1 } else { 1001 };
+        conn.execute(insert, rusqlite::params![
+            i, i, sender, "u_alice", 10i64, 1001i64, qq, 1000 + i * 1000, 1000, "Alice", body_text(&format!("hello {}", i))
+        ]).unwrap();
+    }
+    // 第二个会话，确保 self_uid 启发式稳定
+    conn.execute(insert, rusqlite::params![
+        10i64, 1i64, "u_me", "u_bob", 11i64, 1002i64, 1i64, 2000i64, 2000i64, "Bob", body_text("second session")
+    ]).unwrap();
+    drop(conn);
+    path
+}
+
+#[test]
+fn state_paging_search_and_export() {
+    let dir = temp_dir("state");
+    let path = build_db(&dir);
+    let mut state = UiState::open(&path, None, None).unwrap();
+    assert_eq!(state.all_sessions.len(), 2);
+    assert_eq!(state.sessions.len(), 2);
+    assert_eq!(state.selected.as_ref().unwrap().id.chat_id, 10);
+    assert_eq!(state.messages.len(), 5);
+
+    // 用小页大小重选，验证向旧/向新分页
+    state.page_size = 2;
+    let first = state.sessions[0].clone();
+    state.select_session(first.clone()).unwrap();
+    assert_eq!(state.messages.len(), 2);
+    assert_eq!(state.messages[0].msg_id, 4);
+    assert_eq!(state.messages[1].msg_id, 5);
+    assert!(state.has_more_older);
+    assert_eq!(state.load_older().unwrap(), 2);
+    assert_eq!(state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+    assert_eq!(state.load_older().unwrap(), 1);
+    assert_eq!(state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![1, 2, 3, 4, 5]);
+
+    // 时间跳转包含目标时间最近一页，并可向新加载
+    state.jump_to_time(4000).unwrap();
+    assert_eq!(state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2, 3]);
+    assert!(state.has_more_older);
+    assert!(state.has_more_newer);
+    assert_eq!(state.load_newer().unwrap(), 2);
+    assert_eq!(state.messages.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+    assert!(!state.has_more_newer);
+
+    // 搜索
+    assert_eq!(state.search_current("hello", 10).unwrap(), 5);
+    assert_eq!(state.search_results[0].msg_id, 5);
+    let filter = SearchFilter { keyword: Some("hello".into()), sender_uid: Some("u_me".into()), ..Default::default() };
+    assert_eq!(state.search_current_with(&filter, 10).unwrap(), 3);
+    state.clear_search();
+    assert!(state.search_results.is_empty());
+
+    // 会话筛选
+    state.set_session_filter("Bob");
+    assert_eq!(state.sessions.len(), 1);
+    assert_eq!(state.sessions[0].id.chat_id, 11);
+    state.set_session_filter("");
+    state.set_kind_filter(Some(SessionKind::Group));
+    assert!(state.sessions.is_empty());
+    state.set_kind_filter(None);
+    assert_eq!(state.sessions.len(), 2);
+
+    // 导出 HTML
+    state.select_session(first).unwrap();
+    let out = dir.join("out.html");
+    state.export_html(&out, false).unwrap();
+    let html = std::fs::read_to_string(&out).unwrap();
+    assert!(html.contains("hello 5"));
+    assert!(html.contains("Alice"));
+    // 刷新统计
+    let stats = state.refresh_stats().unwrap();
+    assert_eq!(stats.c2c_count, Some(6));
+    assert_eq!(stats.sessions_c2c, 2);
+
+    // FTS5 搜索缓存接入状态层
+    let cache_path = dir.join("search-cache.sqlite");
+    state.open_search_cache(&cache_path).unwrap();
+    let build = state.sync_search_cache(&CacheBuildOptions::new()).unwrap();
+    assert_eq!(build.messages_added, 6);
+    assert_eq!(state.search_cached("hello", &CacheSearchFilter::default(), 10).unwrap(), 5);
+    assert_eq!(state.cache_results[0].msg_id, 5);
+    assert_eq!(state.search_cached("second", &CacheSearchFilter::default(), 10).unwrap(), 1);
+    state.clear_cache_results();
+    assert!(state.cache_results.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
