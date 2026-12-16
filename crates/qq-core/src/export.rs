@@ -262,7 +262,7 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
             Segment::GrayTip { text } => {
                 let _ = write!(out, "<div class=\"graytip\">{}</div>", html_escape(text));
             }
-            Segment::Forward { json } => {
+            Segment::Forward { json, .. } => {
                 let mut preview = json.chars().take(300).collect::<String>();
                 if json.chars().count() > 300 {
                     preview.push('…');
@@ -280,7 +280,7 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
                     html_escape(text).replace('\n', "<br>")
                 );
             }
-            Segment::Ark { xml, name } => {
+            Segment::Ark { xml, name, .. } => {
                 let brief = extract_xml_attr(xml, "brief")
                     .unwrap_or_else(|| xml.chars().take(120).collect());
                 let _ = write!(

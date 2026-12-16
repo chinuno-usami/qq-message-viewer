@@ -48,6 +48,83 @@ pub struct Message {
     pub segments: Vec<Segment>,
 }
 
+/// `40900` 列中缓存的一条转发/源消息快照（MsgCache）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CachedMessage {
+    pub msg_id: i64,
+    pub seq: i64,
+    pub time: i64,
+    pub sender_uid: String,
+    pub sender_qq: i64,
+    pub sender_name: String,
+    pub sender_card: String,
+    pub segments: Vec<Segment>,
+}
+
+/// 把 `40900` 缓存解析出的消息链挂到第一个尚未挂载的卡片/转发段上，
+/// 同时递归查找引用消息内部的卡片；不复制整棵缓存树。
+pub fn attach_forward_cache(segments: &mut [Segment], cached: Vec<CachedMessage>) {
+    attach_forward_cache_with_status(segments, cached, false);
+}
+
+/// 挂载缓存，并把解析截断标志同步到实际承载缓存的卡片上。
+pub fn attach_forward_cache_with_status(
+    segments: &mut [Segment],
+    cached: Vec<CachedMessage>,
+    truncated: bool,
+) {
+    if cached.is_empty() {
+        return;
+    }
+    let mut pending = Some(cached);
+    for seg in segments.iter_mut() {
+        attach_forward_cache_segment(seg, &mut pending, truncated);
+        if pending.is_none() {
+            break;
+        }
+    }
+}
+
+fn attach_forward_cache_segment(
+    seg: &mut Segment,
+    pending: &mut Option<Vec<CachedMessage>>,
+    truncated: bool,
+) {
+    let Some(cached) = pending.take() else {
+        return;
+    };
+    match seg {
+        Segment::Forward {
+            cached: slot,
+            cache_truncated,
+            ..
+        }
+        | Segment::Ark {
+            cached: slot,
+            cache_truncated,
+            ..
+        } if slot.is_empty() => {
+            *slot = cached;
+            if truncated {
+                *cache_truncated = true;
+            }
+        }
+        Segment::Reply { inner, .. } => {
+            let mut nested = Some(cached);
+            for child in inner.iter_mut() {
+                attach_forward_cache_segment(child, &mut nested, truncated);
+                if nested.is_none() {
+                    break;
+                }
+            }
+            *pending = nested;
+        }
+        _ => {
+            *pending = Some(cached);
+        }
+    }
+}
+
 /// 40800 内一条 MsgContent 解析结果（按 45002 分型）。
 #[derive(Debug, Clone, Serialize)]
 pub enum Segment {
@@ -80,8 +157,10 @@ pub enum Segment {
     },
     Video {
         md5: String,
+        thumb_md5: String,
         file_name: String,
         local_path: Option<String>,
+        thumb_path: Option<String>,
         raw_local_path: Option<String>,
         size: i64,
         width: i64,
@@ -112,6 +191,8 @@ pub enum Segment {
     },
     Forward {
         json: String,
+        cached: Vec<CachedMessage>,
+        cache_truncated: bool,
     },
     RichText {
         text: String,
@@ -119,6 +200,8 @@ pub enum Segment {
     Ark {
         xml: String,
         name: String,
+        cached: Vec<CachedMessage>,
+        cache_truncated: bool,
     },
     RedBag {
         summary: String,
@@ -227,4 +310,88 @@ pub fn message_plain_text(msg: &Message) -> String {
         .map(segment_preview)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached_msg(id: i64) -> CachedMessage {
+        CachedMessage {
+            msg_id: id,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn attach_forward_cache_marks_truncated_card() {
+        let mut segments = vec![Segment::Forward {
+            json: "{}".into(),
+            cached: Vec::new(),
+            cache_truncated: false,
+        }];
+        attach_forward_cache_with_status(&mut segments, vec![cached_msg(1)], true);
+        let Segment::Forward {
+            cached,
+            cache_truncated,
+            ..
+        } = &segments[0]
+        else {
+            panic!("expected forward");
+        };
+        assert_eq!(cached.len(), 1);
+        assert!(*cache_truncated);
+    }
+
+    #[test]
+    fn attach_forward_cache_recurses_reply_and_uses_first_empty_slot() {
+        let mut segments = vec![
+            Segment::Reply {
+                target_msg_id: 1,
+                target_seq: 0,
+                target_time: 0,
+                summary: String::new(),
+                sender_name: String::new(),
+                inner: vec![Segment::Forward {
+                    json: "{}".into(),
+                    cached: Vec::new(),
+                    cache_truncated: false,
+                }],
+            },
+            Segment::Ark {
+                xml: String::new(),
+                name: String::new(),
+                cached: Vec::new(),
+                cache_truncated: false,
+            },
+        ];
+        attach_forward_cache(&mut segments, vec![cached_msg(7)]);
+        let Segment::Reply { inner, .. } = &segments[0] else {
+            panic!("expected reply");
+        };
+        let Segment::Forward { cached, .. } = &inner[0] else {
+            panic!("expected inner forward");
+        };
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].msg_id, 7);
+        let Segment::Ark { cached, .. } = &segments[1] else {
+            panic!("expected ark");
+        };
+        assert!(cached.is_empty(), "只应挂载到第一个空卡片，不复制整棵树");
+
+        // 再次挂载应跳过已占用的引用内卡片，落到下一个空卡片。
+        attach_forward_cache(&mut segments, vec![cached_msg(8)]);
+        let Segment::Reply { inner, .. } = &segments[0] else {
+            panic!("expected reply");
+        };
+        let Segment::Forward { cached, .. } = &inner[0] else {
+            panic!("expected inner forward");
+        };
+        assert_eq!(cached[0].msg_id, 7);
+        let Segment::Ark { cached, .. } = &segments[1] else {
+            panic!("expected ark");
+        };
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].msg_id, 8);
+    }
 }

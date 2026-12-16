@@ -1442,3 +1442,52 @@ fn decode_b64(s: &str) -> Vec<u8> {
     }
     out
 }
+
+#[test]
+fn legacy_table_without_40900_column_still_fetches_messages() {
+    let dir = temp_dir("legacy-40900");
+    let db_path = dir.join("nt_msg.db");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        r#"
+CREATE TABLE c2c_msg_table(
+  [40001] INTEGER PRIMARY KEY,
+  [40003] INTEGER,[40010] INTEGER,[40011] INTEGER,
+  [40020] TEXT,[40021] TEXT,[40027] INTEGER,[40030] INTEGER,
+  [40033] INTEGER,[40050] INTEGER,[40058] INTEGER,
+  [40090] TEXT,[40093] TEXT,[40800] BLOB
+);
+CREATE INDEX c2c_msg_table_idx40027_40050 ON c2c_msg_table([40027],[40050]);
+"#,
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO c2c_msg_table VALUES (?1,?2,1,2,?3,?4,?5,?6,?7,?8,?9,'',?10,?11)",
+        rusqlite::params![
+            1i64,
+            1i64,
+            "u_me",
+            "u_alice",
+            10i64,
+            1001i64,
+            1i64,
+            1000i64,
+            1000i64,
+            "Alice",
+            msg_body_text("legacy text")
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    let sessions = db.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    let page = db.latest(&sessions[0], 10).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert!(matches!(
+        &page.messages[0].segments[0],
+        Segment::Text { text, .. } if text == "legacy text"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

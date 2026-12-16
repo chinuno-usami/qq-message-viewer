@@ -9,13 +9,19 @@ use rusqlite::{params_from_iter, Connection};
 use serde::Serialize;
 
 use crate::aux_db::AuxData;
-use crate::content::parse_msg_body;
+use crate::content::{parse_cached_messages_with_budget, parse_msg_body};
 use crate::error::{CoreError, CoreResult};
 use crate::key_provider::Passphrase;
-use crate::model::{message_plain_text, Message, Segment, Session, SessionId, SessionKind};
+use crate::model::{
+    attach_forward_cache_with_status, message_plain_text, Message, Segment, Session, SessionId,
+    SessionKind,
+};
 use crate::nt_sqlcipher::{has_hot_wal, open_database_connection, ReadOnlyConn};
 
-const MSG_COLS: &str = "[40001],[40003],[40010],[40011],[40020],[40021],[40027],[40030],[40033],[40050],[40058],[40090],[40093],[40800]";
+const MSG_COLS: &str = "[40001],[40003],[40010],[40011],[40020],[40021],[40027],[40030],[40033],[40050],[40058],[40090],[40093],[40800],[40900]";
+const MSG_COLS_LEGACY: &str = "[40001],[40003],[40010],[40011],[40020],[40021],[40027],[40030],[40033],[40050],[40058],[40090],[40093],[40800]";
+/// 单次分页查询共享的缓存解析预算，避免一页多条大转发时总量失控。
+const PAGE_CACHE_MESSAGE_BUDGET: usize = 1500;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Cursor {
@@ -103,6 +109,7 @@ struct RawRow {
     sender_card: String,
     sender_name: String,
     blob: Option<Vec<u8>>,
+    cache_blob: Option<Vec<u8>>,
 }
 
 pub struct NtDatabase {
@@ -115,6 +122,9 @@ pub struct NtDatabase {
     has_c2c: bool,
     has_group: bool,
     has_dataline: bool,
+    has_40900_c2c: bool,
+    has_40900_group: bool,
+    has_40900_dataline: bool,
     recent: RecentIndex,
     /// 容错分页时从 VFS 旁路取出的错误说明（最多保留 DAMAGE_NOTES_MAX 条）
     damage_notes: Mutex<Vec<String>>,
@@ -129,6 +139,19 @@ fn table_exists(conn: &Connection, table: &str) -> bool {
         |_| Ok(()),
     )
     .is_ok()
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> CoreResult<bool> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma).map_err(CoreError::classify_sqlite)?;
+    let mut rows = stmt.query([]).map_err(CoreError::classify_sqlite)?;
+    while let Some(row) = rows.next().map_err(CoreError::classify_sqlite)? {
+        let name: String = row.get(1).map_err(CoreError::classify_sqlite)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn val_str(v: Value) -> String {
@@ -265,6 +288,25 @@ impl NtDatabase {
                 "c2c_msg_table / group_msg_table".into(),
             ));
         }
+        let mut open_notes = Vec::new();
+        let mut detect_40900 = |table: &str, exists: bool| -> bool {
+            if !exists {
+                return false;
+            }
+            match table_has_column(conn.conn(), table, "40900") {
+                Ok(v) => v,
+                Err(e) => {
+                    open_notes.push(format!(
+                        "检测 {table} 的 40900 列失败，已按旧版结构继续读取: {e}"
+                    ));
+                    false
+                }
+            }
+        };
+        let has_40900_c2c = detect_40900("c2c_msg_table", has_c2c);
+        let has_40900_group = detect_40900("group_msg_table", has_group);
+        let has_40900_dataline = detect_40900("dataline_msg_table", has_dataline);
+        drop(detect_40900);
         let (aux, self_uid, self_uin) = match shared {
             Some((aux, uid, uin)) => (aux, uid, uin),
             None => {
@@ -284,8 +326,11 @@ impl NtDatabase {
             has_c2c,
             has_group,
             has_dataline,
+            has_40900_c2c,
+            has_40900_group,
+            has_40900_dataline,
             recent,
-            damage_notes: Mutex::new(Vec::new()),
+            damage_notes: Mutex::new(open_notes),
         })
     }
 
@@ -698,11 +743,22 @@ impl NtDatabase {
             PageAnchor::After(_) => "ASC",
             _ => "DESC",
         };
-        let sql = format!(
-            "SELECT {MSG_COLS} FROM {table} WHERE [40027] = ?{cond} ORDER BY {key_col} {order_dir}, [40001] {order_dir} LIMIT ?"
-        );
         args.push(Value::Integer((limit + 1) as i64));
         let conn = self.conn.conn();
+        let has_cache_col = match table {
+            "c2c_msg_table" => self.has_40900_c2c,
+            "group_msg_table" => self.has_40900_group,
+            "dataline_msg_table" => self.has_40900_dataline,
+            _ => false,
+        };
+        let cols = if has_cache_col {
+            MSG_COLS
+        } else {
+            MSG_COLS_LEGACY
+        };
+        let sql = format!(
+            "SELECT {cols} FROM {table} WHERE [40027] = ?{cond} ORDER BY {key_col} {order_dir}, [40001] {order_dir} LIMIT ?"
+        );
         let mut stmt = conn.prepare(&sql).map_err(CoreError::classify_sqlite)?;
         let mut rows = stmt
             .query(params_from_iter(args.iter()))
@@ -728,15 +784,21 @@ impl NtDatabase {
                     Ok(rusqlite::types::ValueRef::Text(b)) => Some(b.to_vec()),
                     _ => None,
                 },
+                cache_blob: match row.get_ref(14) {
+                    Ok(rusqlite::types::ValueRef::Blob(b)) => Some(b.to_vec()),
+                    Ok(rusqlite::types::ValueRef::Text(b)) => Some(b.to_vec()),
+                    _ => None,
+                },
             });
         }
         let has_more = raw.len() > limit;
         if has_more {
             raw.truncate(limit);
         }
+        let mut cache_budget = PAGE_CACHE_MESSAGE_BUDGET;
         let mut messages: Vec<Message> = raw
             .into_iter()
-            .map(|r| self.build_message(session, r))
+            .map(|r| self.build_message(session, r, &mut cache_budget))
             .collect();
         if !matches!(anchor, PageAnchor::After(_)) {
             messages.reverse();
@@ -749,14 +811,18 @@ impl NtDatabase {
         })
     }
 
-    fn build_message(&self, session: &Session, r: RawRow) -> Message {
-        let segments = match &r.blob {
+    fn build_message(&self, session: &Session, r: RawRow, cache_budget: &mut usize) -> Message {
+        let mut segments = match &r.blob {
             Some(b) if !b.is_empty() => match parse_msg_body(b) {
                 Ok(segs) => segs,
                 Err(_) => vec![Segment::Corrupted { msg_id: r.msg_id }],
             },
             _ => Vec::new(),
         };
+        if let Some(cache) = r.cache_blob.as_deref() {
+            let parsed = parse_cached_messages_with_budget(cache, cache_budget);
+            attach_forward_cache_with_status(&mut segments, parsed.messages, parsed.truncated);
+        }
         let mut sender_name = r.sender_name;
         let mut sender_card = r.sender_card;
         if session.kind == SessionKind::Group {

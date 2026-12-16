@@ -719,9 +719,9 @@ fn format_segment(seg: &Segment) -> String {
             )
         }
         Segment::GrayTip { text } => format!("[灰条] {}", text),
-        Segment::Forward { json } => format!("[转发/卡片] {}", truncate(json, 120)),
+        Segment::Forward { json, .. } => format!("[转发/卡片] {}", truncate(json, 120)),
         Segment::RichText { text } => text.clone(),
-        Segment::Ark { xml, name } => format!("[Ark 卡片 {}] {}", name, summarize_xml(xml)),
+        Segment::Ark { xml, name, .. } => format!("[Ark 卡片 {}] {}", name, summarize_xml(xml)),
         Segment::RedBag { summary } => format!("[红包] {}", summary),
         Segment::Call {
             call_type,

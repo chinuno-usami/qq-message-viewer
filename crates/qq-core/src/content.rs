@@ -1,6 +1,6 @@
 use crate::error::CoreResult;
 use crate::key_provider::to_hex;
-use crate::model::Segment;
+use crate::model::{attach_forward_cache_with_status, CachedMessage, Segment};
 use crate::wire::{parse_fields, Field};
 
 fn first_varint(fields: &[Field], num: u32) -> Option<i64> {
@@ -346,6 +346,143 @@ pub fn parse_msg_body(blob: &[u8]) -> CoreResult<Vec<Segment>> {
     Ok(out)
 }
 
+const MAX_CACHE_DEPTH: usize = 8;
+const MAX_CACHE_MESSAGES: usize = 500;
+
+/// 单条消息 `40900` 缓存解析结果。
+#[derive(Debug, Clone, Default)]
+pub struct ParsedCachedMessages {
+    pub messages: Vec<CachedMessage>,
+    /// 是否因单条/页面预算或递归深度限制而丢弃了部分缓存内容。
+    pub truncated: bool,
+}
+
+/// 兼容旧调用：使用单条消息独立预算解析，不暴露截断状态。
+pub fn parse_cached_messages(blob: &[u8]) -> Vec<CachedMessage> {
+    let mut budget = MAX_CACHE_MESSAGES;
+    parse_cached_messages_with_budget(blob, &mut budget).messages
+}
+
+/// 解析 `[40900]` 列中的 MsgCache / 转发消息快照，并共享调用方传入的页面级预算。
+pub fn parse_cached_messages_with_budget(
+    blob: &[u8],
+    remaining_budget: &mut usize,
+) -> ParsedCachedMessages {
+    let mut result = ParsedCachedMessages::default();
+    if blob.is_empty() {
+        return result;
+    }
+    let Ok(fields) = parse_fields(blob) else {
+        return result;
+    };
+    let is_direct_message = fields.iter().any(|f| f.number == 40800 && f.wire_type == 2)
+        || fields
+            .iter()
+            .any(|f| matches!(f.number, 40001 | 40011 | 40020 | 40050 | 40093));
+    let has_wrapper = fields.iter().any(|f| f.number == 40900 && f.wire_type == 2);
+    if !is_direct_message && !has_wrapper {
+        return result;
+    }
+    let cap = (*remaining_budget).min(MAX_CACHE_MESSAGES);
+    let mut ctx = CacheParseCtx { budget: cap };
+    if is_direct_message {
+        result.truncated = parse_cached_fields_into(&fields, 0, &mut ctx, &mut result.messages);
+    } else {
+        for f in fields
+            .iter()
+            .filter(|f| f.number == 40900 && f.wire_type == 2)
+        {
+            result.truncated |= parse_cached_into(&f.bytes, 0, &mut ctx, &mut result.messages);
+        }
+    }
+    let used = cap.saturating_sub(ctx.budget);
+    *remaining_budget = remaining_budget.saturating_sub(used);
+    result
+}
+
+struct CacheParseCtx {
+    budget: usize,
+}
+
+fn parse_cached_into(
+    blob: &[u8],
+    depth: usize,
+    ctx: &mut CacheParseCtx,
+    out: &mut Vec<CachedMessage>,
+) -> bool {
+    if blob.is_empty() {
+        return false;
+    }
+    if depth > MAX_CACHE_DEPTH {
+        return true;
+    }
+    if ctx.budget == 0 {
+        return true;
+    }
+    let Ok(fields) = parse_fields(blob) else {
+        return false;
+    };
+    parse_cached_fields_into(&fields, depth, ctx, out)
+}
+
+fn parse_cached_fields_into(
+    fields: &[Field],
+    depth: usize,
+    ctx: &mut CacheParseCtx,
+    out: &mut Vec<CachedMessage>,
+) -> bool {
+    if depth > MAX_CACHE_DEPTH {
+        return true;
+    }
+    if ctx.budget == 0 {
+        return true;
+    }
+    let has_blob = fields.iter().any(|f| f.number == 40800 && f.wire_type == 2);
+    let child_fields: Vec<&Field> = fields
+        .iter()
+        .filter(|f| f.number == 40900 && f.wire_type == 2)
+        .collect();
+    // 纯容器（没有 40800 正文、只有子 40900）：透传子消息，避免整棵子树丢失。
+    if !has_blob && !child_fields.is_empty() {
+        let mut truncated = false;
+        for f in child_fields {
+            truncated |= parse_cached_into(&f.bytes, depth + 1, ctx, out);
+        }
+        return truncated;
+    }
+    let has_scalar = fields
+        .iter()
+        .any(|f| matches!(f.number, 40001 | 40020 | 40050 | 40093));
+    if !has_blob && !has_scalar {
+        return false;
+    }
+    ctx.budget -= 1;
+    let mut segments = Vec::new();
+    for f in fields
+        .iter()
+        .filter(|f| f.number == 40800 && f.wire_type == 2)
+    {
+        segments.extend(parse_content_bytes(&f.bytes, 0));
+    }
+    let mut children = Vec::new();
+    let mut truncated = false;
+    for f in child_fields {
+        truncated |= parse_cached_into(&f.bytes, depth + 1, ctx, &mut children);
+    }
+    attach_forward_cache_with_status(&mut segments, children, truncated);
+    out.push(CachedMessage {
+        msg_id: flex_i64(fields, 40001).unwrap_or(0),
+        seq: flex_i64(fields, 40003).unwrap_or(0),
+        time: flex_i64(fields, 40050).unwrap_or(0),
+        sender_uid: extract_string(fields, 40020),
+        sender_qq: flex_i64(fields, 40033).unwrap_or(0),
+        sender_name: extract_string(fields, 40093),
+        sender_card: extract_string(fields, 40090),
+        segments,
+    });
+    truncated
+}
+
 fn parse_content_bytes(bytes: &[u8], depth: usize) -> Vec<Segment> {
     if depth > MAX_DEPTH {
         return vec![Segment::Unknown {
@@ -465,9 +602,11 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
                 None
             };
             Segment::Video {
-                md5: extract_md5_any(fields, &[45406, 45862, 45503]),
+                md5: extract_md5_any(fields, &[45406, 45503, 45862]),
+                thumb_md5: extract_md5_any(fields, &[45862]),
                 file_name: extract_string_any(fields, &[45402, 45403]),
                 local_path: None,
+                thumb_path: None,
                 raw_local_path,
                 size: flex_i64(fields, 45405).unwrap_or(0),
                 width: flex_i64(fields, 45413)
@@ -525,6 +664,8 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
         }
         10 => Segment::Forward {
             json: extract_string(fields, 47901),
+            cached: Vec::new(),
+            cache_truncated: false,
         },
         11 => Segment::MarketFace {
             pack_id: flex_string(fields, 80810),
@@ -539,6 +680,8 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
         16 => Segment::Ark {
             xml: extract_string(fields, 48602),
             name: extract_string_any(fields, &[48603, 48601]),
+            cached: Vec::new(),
+            cache_truncated: false,
         },
         21 => Segment::Call {
             call_type: flex_i64(fields, 48151).unwrap_or(0),
@@ -760,5 +903,100 @@ mod tests {
     #[test]
     fn empty_blob_is_empty() {
         assert!(parse_msg_body(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_nested_forward_cache() {
+        let nested_ark = content(16, &[field_bytes(48602, b"<msg action=\"viewMultiMsg\"/>")]);
+        let mid_msg = [
+            field_varint(40001, 11),
+            field_bytes(40020, b"u_mid"),
+            field_varint(40033, 10001),
+            field_varint(40050, 1700000001),
+            field_bytes(40093, b"Bob"),
+            field_bytes(40800, &nested_ark),
+            field_bytes(40900, &leaf_msg()),
+        ]
+        .concat();
+        let top_ark = content(16, &[field_bytes(48602, b"<msg action=\"viewMultiMsg\"/>")]);
+        let top_msg = [
+            field_varint(40001, 10),
+            field_bytes(40020, b"u_top"),
+            field_varint(40033, 10000),
+            field_varint(40050, 1700000000),
+            field_bytes(40093, b"Alice"),
+            field_bytes(40800, &top_ark),
+            field_bytes(40900, &mid_msg),
+        ]
+        .concat();
+        let column = field_bytes(40900, &top_msg);
+
+        let msgs = parse_cached_messages(&column);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].msg_id, 10);
+        assert_eq!(msgs[0].sender_name, "Alice");
+        let Segment::Ark { cached, .. } = &msgs[0].segments[0] else {
+            panic!("expected top Ark segment");
+        };
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].msg_id, 11);
+        assert_eq!(cached[0].sender_name, "Bob");
+        let Segment::Ark { cached: leaf, .. } = &cached[0].segments[0] else {
+            panic!("expected nested Ark segment");
+        };
+        assert_eq!(leaf.len(), 1);
+        assert_eq!(leaf[0].sender_name, "Leaf");
+        assert!(matches!(
+            &leaf[0].segments[0],
+            Segment::Text { text, .. } if text == "deep text"
+        ));
+    }
+
+    #[test]
+    fn cache_budget_reports_truncation() {
+        let mut column = Vec::new();
+        for id in 1..=3i64 {
+            let msg = [
+                field_varint(40001, id as u64),
+                field_bytes(40093, b"U"),
+                field_bytes(40800, &content(1, &[field_bytes(45101, b"x")])),
+            ]
+            .concat();
+            column.extend(field_bytes(40900, &msg));
+        }
+        let mut budget = 2;
+        let parsed = parse_cached_messages_with_budget(&column, &mut budget);
+        assert_eq!(parsed.messages.len(), 2);
+        assert!(parsed.truncated);
+        assert_eq!(budget, 0);
+
+        let mut budget = 10;
+        let parsed = parse_cached_messages_with_budget(&column, &mut budget);
+        assert_eq!(parsed.messages.len(), 3);
+        assert!(!parsed.truncated);
+        assert_eq!(budget, 7);
+    }
+
+    #[test]
+    fn promotes_child_only_cache_container() {
+        let container = field_bytes(40900, &leaf_msg());
+        let column = field_bytes(40900, &container);
+        let msgs = parse_cached_messages(&column);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].msg_id, 12);
+        assert_eq!(msgs[0].sender_name, "Leaf");
+        assert!(matches!(
+            &msgs[0].segments[0],
+            Segment::Text { text, .. } if text == "deep text"
+        ));
+    }
+
+    fn leaf_msg() -> Vec<u8> {
+        [
+            field_varint(40001, 12),
+            field_bytes(40093, b"Leaf"),
+            field_bytes(40800, &content(1, &[field_bytes(45101, b"deep text")])),
+        ]
+        .concat()
     }
 }

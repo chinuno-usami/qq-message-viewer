@@ -4,7 +4,7 @@
 //! 重型操作（打开数据库、构建媒体索引、同步搜索缓存）在后台线程执行，
 //! 主线程只更新界面状态。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -31,7 +31,9 @@ use qq_core::aux_db::AuxData;
 use qq_core::error::{CoreError, CoreResult};
 use qq_core::key_provider::Passphrase;
 use qq_core::media::MediaIndex;
-use qq_core::model::{message_plain_text, Message, Segment, Session, SessionKind};
+use qq_core::model::{
+    message_plain_text, segment_preview, CachedMessage, Message, Segment, Session, SessionKind,
+};
 use qq_core::nt_db::{NtDatabase, SearchFilter};
 use qq_core::nt_sqlcipher::is_plain_sqlite;
 use qq_core::search_cache::{CacheBuildOptions, CacheBuildStats, CacheSearchFilter, SearchCache};
@@ -451,7 +453,15 @@ fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::ffi::OsStrExt;
         use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows_sys::Win32::UI::Shell::{
+            ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
+        };
+
         let mut target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let text = target.to_string_lossy().to_string();
         if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
@@ -461,8 +471,34 @@ fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
             target = PathBuf::from(stripped);
         }
         if target.is_file() {
-            // explorer 对分开的 "/select," 与路径参数解析不稳定，偶尔只打开目录不选中文件；
-            // 使用原始命令行参数一次性传入 "/select,\"完整路径\""。
+            // 优先使用 Shell API 在原有资源管理器中选中文件；首次定位也能可靠选中。
+            let wide: Vec<u16> = target
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let com_init = unsafe {
+                CoInitializeEx(
+                    std::ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            let mut selected = false;
+            unsafe {
+                let pidl = ILCreateFromPathW(wide.as_ptr());
+                if !pidl.is_null() {
+                    let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                    ILFree(pidl);
+                    selected = hr >= 0;
+                }
+            }
+            if com_init >= 0 {
+                unsafe { CoUninitialize() };
+            }
+            if selected {
+                return Ok(());
+            }
+            // 回退：使用原始命令行参数一次性传入 "/select,\"完整路径\""。
             let mut cmd = std::process::Command::new("explorer.exe");
             cmd.raw_arg(format!("/select,\"{}\"", target.display()));
             cmd.spawn().map(|_| ())
@@ -1314,11 +1350,443 @@ fn estimated_text_height(text: &str, chars_per_line: usize, line_h: f32) -> f32 
     wrapped_line_count(text, chars_per_line) as f32 * line_h + 10.0
 }
 
+fn cached_sender_label(msg: &CachedMessage) -> String {
+    if !msg.sender_card.is_empty() {
+        msg.sender_card.clone()
+    } else if !msg.sender_name.is_empty() {
+        msg.sender_name.clone()
+    } else if msg.sender_qq != 0 {
+        msg.sender_qq.to_string()
+    } else if !msg.sender_uid.is_empty() {
+        msg.sender_uid.clone()
+    } else {
+        "未知发送者".into()
+    }
+}
+
+fn cached_preview_text(msg: &CachedMessage) -> String {
+    if msg.segments.is_empty() {
+        return "[空消息]".into();
+    }
+    msg.segments
+        .iter()
+        .map(segment_preview)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+const CACHED_PAGE_SIZE: usize = 50;
+const CACHED_ROW_HEADER_HEIGHT: f32 = 28.0;
+
+fn cached_row_key(parent_key: &str, idx: usize) -> String {
+    format!("{parent_key}/{idx}")
+}
+
+fn cached_child_id(key: &str) -> i64 {
+    (stable_text_hash(key) & 0x7fff_ffff_ffff_ffff) as i64
+}
+
+fn cached_visible_count(
+    cache_limits: &HashMap<String, usize>,
+    parent_key: &str,
+    total: usize,
+) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    let limit = cache_limits
+        .get(parent_key)
+        .copied()
+        .unwrap_or(CACHED_PAGE_SIZE);
+    limit.max(CACHED_PAGE_SIZE).min(total)
+}
+
+fn cached_list_footer_height(total: usize, visible: usize) -> f32 {
+    if visible < total {
+        30.0
+    } else {
+        20.0
+    }
+}
+
+fn optional_text_height(text: &str, chars_per_line: usize, line_h: f32) -> f32 {
+    if text.is_empty() {
+        0.0
+    } else {
+        estimated_text_height(text, chars_per_line, line_h)
+    }
+}
+
+fn estimate_cached_messages_height(
+    cached: &[CachedMessage],
+    parent_key: &str,
+    show_media: bool,
+    raw_views: &HashSet<String>,
+    expanded_nodes: &HashSet<String>,
+    cache_limits: &HashMap<String, usize>,
+    depth: usize,
+) -> f32 {
+    if depth > 10 {
+        return 52.0;
+    }
+    let visible = cached_visible_count(cache_limits, parent_key, cached.len());
+    let mut total = 0.0f32;
+    for (idx, msg) in cached.iter().take(visible).enumerate() {
+        let key = cached_row_key(parent_key, idx);
+        let mut h = CACHED_ROW_HEADER_HEIGHT;
+        if expanded_nodes.contains(&key) {
+            let child_id = cached_child_id(&key);
+            let detail: f32 = msg
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(si, seg)| {
+                    estimate_cached_segment_height(
+                        seg,
+                        child_id,
+                        si,
+                        show_media,
+                        raw_views,
+                        expanded_nodes,
+                        cache_limits,
+                        depth + 1,
+                    )
+                })
+                .sum();
+            let content_h = if msg.segments.is_empty() {
+                18.0
+            } else {
+                detail + msg.segments.len().saturating_sub(1) as f32 * 4.0
+            };
+            // 展开区 p_2 上下内边距 + 顶部分隔线
+            h += content_h + 17.0;
+        }
+        total += h + 4.0;
+    }
+    total
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_cached_segment_height(
+    seg: &Segment,
+    msg_id: i64,
+    si: usize,
+    show_media: bool,
+    raw_views: &HashSet<String>,
+    expanded_nodes: &HashSet<String>,
+    cache_limits: &HashMap<String, usize>,
+    depth: usize,
+) -> f32 {
+    if depth > 10 {
+        return 52.0;
+    }
+    let raw_key = format!("{}:{}", msg_id, si);
+    match seg {
+        Segment::Text { text, .. } => estimated_text_height(text, 28, 20.0) + 6.0,
+        Segment::RichText { text } => estimated_text_height(text, 26, 20.0) + 44.0,
+        Segment::Image {
+            md5,
+            file_name,
+            local_path,
+            width,
+            height,
+            ..
+        } => {
+            if show_media && local_path.is_some() {
+                164.0
+            } else {
+                let label = format!(
+                    "[图片] {} · {}x{} · md5={}",
+                    if file_name.is_empty() {
+                        "(未命名)"
+                    } else {
+                        file_name.as_str()
+                    },
+                    width,
+                    height,
+                    md5
+                );
+                estimated_text_height(&label, 30, 17.0) + 14.0
+            }
+        }
+        Segment::Reply { summary, inner, .. } => {
+            let body_h = if summary.is_empty() {
+                inner
+                    .iter()
+                    .take(4)
+                    .enumerate()
+                    .map(|(idx, child)| {
+                        estimate_cached_segment_height(
+                            child,
+                            msg_id,
+                            si + 1000 + idx,
+                            show_media,
+                            raw_views,
+                            expanded_nodes,
+                            cache_limits,
+                            depth + 1,
+                        )
+                    })
+                    .sum::<f32>()
+                    + 8.0
+            } else {
+                estimated_text_height(summary, 28, 18.0)
+            };
+            body_h + 48.0
+        }
+        Segment::GrayTip { text } => estimated_text_height(text, 38, 17.0) + 8.0,
+        Segment::Forward {
+            json,
+            cached,
+            cache_truncated,
+        } => {
+            if raw_views.contains(&raw_key) {
+                let pretty = pretty_detail_content(json);
+                estimated_text_height(&pretty, 38, 17.0) + 70.0
+            } else {
+                let card = parse_forward_card(json);
+                let visible = cached_visible_count(cache_limits, &raw_key, cached.len());
+                let cached_h = if cached.is_empty() {
+                    0.0
+                } else {
+                    estimate_cached_messages_height(
+                        cached,
+                        &raw_key,
+                        show_media,
+                        raw_views,
+                        expanded_nodes,
+                        cache_limits,
+                        depth,
+                    )
+                };
+                let rows_h: f32 = if cached.is_empty() {
+                    card.entries
+                        .iter()
+                        .map(|(label, value)| {
+                            estimated_text_height(&format!("{label}：{value}"), 28, 18.0) + 2.0
+                        })
+                        .sum()
+                } else {
+                    0.0
+                };
+                let footer_h = if cached.is_empty() {
+                    optional_text_height(&card.footer, 28, 16.0)
+                } else {
+                    cached_list_footer_height(cached.len(), visible)
+                };
+                estimated_text_height(&card.title, 28, 19.0)
+                    + rows_h
+                    + cached_h
+                    + footer_h
+                    + if *cache_truncated { 20.0 } else { 0.0 }
+                    + 62.0
+            }
+        }
+        Segment::Ark {
+            xml,
+            cached,
+            cache_truncated,
+            ..
+        } => {
+            if raw_views.contains(&raw_key) {
+                estimated_text_height(xml, 38, 17.0) + 70.0
+            } else {
+                let card = parse_ark_card(xml);
+                let visible = cached_visible_count(cache_limits, &raw_key, cached.len());
+                let cached_h = if cached.is_empty() {
+                    0.0
+                } else {
+                    estimate_cached_messages_height(
+                        cached,
+                        &raw_key,
+                        show_media,
+                        raw_views,
+                        expanded_nodes,
+                        cache_limits,
+                        depth,
+                    )
+                };
+                let rows_h: f32 = if cached.is_empty() {
+                    card.entries
+                        .iter()
+                        .map(|(sender, content)| {
+                            let line = if sender.is_empty() {
+                                content.clone()
+                            } else {
+                                format!("{sender}: {content}")
+                            };
+                            estimated_text_height(&line, 28, 19.0) + 2.0
+                        })
+                        .sum()
+                } else {
+                    0.0
+                };
+                let footer_h = if cached.is_empty() {
+                    optional_text_height(&card.footer, 30, 16.0)
+                } else {
+                    cached_list_footer_height(cached.len(), visible)
+                };
+                estimated_text_height(&card.title, 28, 19.0)
+                    + rows_h
+                    + cached_h
+                    + footer_h
+                    + if *cache_truncated { 20.0 } else { 0.0 }
+                    + 62.0
+            }
+        }
+        Segment::File {
+            name,
+            md5,
+            size,
+            local_path,
+            raw_local_path,
+        } => {
+            let title = format!(
+                "[文件] {}",
+                if name.is_empty() {
+                    "(未命名)"
+                } else {
+                    name.as_str()
+                }
+            );
+            let meta = format!("{} · md5={}", human_size(*size), md5);
+            let mut h = estimated_text_height(&title, 26, 19.0)
+                + estimated_text_height(&meta, 30, 17.0)
+                + 24.0;
+            if let Some(p) = local_path.as_ref().or(raw_local_path.as_ref()) {
+                h += estimated_text_height(p, 30, 17.0) + 42.0;
+            }
+            h
+        }
+        Segment::Voice {
+            md5,
+            file_name,
+            duration_ms,
+            local_path,
+        } => {
+            let title = format!(
+                "[语音] {} {}",
+                if file_name.is_empty() {
+                    "(未命名)"
+                } else {
+                    file_name.as_str()
+                },
+                duration_ms
+                    .map(|d| format!("{:.1}s", d as f64 / 1000.0))
+                    .unwrap_or_default()
+            );
+            let meta = format!(
+                "md5={}{}",
+                md5,
+                local_path
+                    .as_ref()
+                    .map(|p| format!(" · {p}"))
+                    .unwrap_or_default()
+            );
+            estimated_text_height(&title, 26, 19.0)
+                + estimated_text_height(&meta, 30, 17.0)
+                + if local_path.is_some() { 46.0 } else { 8.0 }
+        }
+        Segment::Video {
+            file_name,
+            md5,
+            width,
+            height,
+            duration,
+            local_path,
+            thumb_path,
+            raw_local_path,
+            ..
+        } => {
+            let title = format!(
+                "[视频] {} · {}x{} · {}s",
+                if file_name.is_empty() {
+                    "(未命名)"
+                } else {
+                    file_name.as_str()
+                },
+                width,
+                height,
+                duration.unwrap_or(0)
+            );
+            let meta = format!(
+                "md5={}{}",
+                md5,
+                local_path
+                    .as_ref()
+                    .map(|p| format!(" · {p}"))
+                    .unwrap_or_default()
+            );
+            let mut h = estimated_text_height(&title, 26, 19.0)
+                + estimated_text_height(&meta, 30, 17.0)
+                + 24.0;
+            if show_media && thumb_path.is_some() {
+                h += 150.0;
+            }
+            if let Some(p) = local_path.as_ref().or(raw_local_path.as_ref()) {
+                h += estimated_text_height(p, 30, 17.0) + 42.0;
+            }
+            h
+        }
+        Segment::Face { id, text } => {
+            let label = if text.is_empty() {
+                format!("[QQ 表情 {}]", id)
+            } else {
+                format!("[QQ 表情 {}] {}", id, text)
+            };
+            estimated_text_height(&label, 28, 18.0) + 10.0
+        }
+        Segment::MarketFace { pack_id, name, .. } => {
+            let label = format!(
+                "[商城表情] {} (pack={})",
+                if name.is_empty() {
+                    "(未命名)"
+                } else {
+                    name.as_str()
+                },
+                pack_id
+            );
+            estimated_text_height(&label, 28, 18.0) + 10.0
+        }
+        Segment::Unknown {
+            content_type,
+            raw_len,
+        } => {
+            let label = format!("[未知消息段 type={} {} bytes]", content_type, raw_len);
+            estimated_text_height(&label, 30, 17.0) + 14.0
+        }
+        Segment::Corrupted { msg_id } => {
+            estimated_text_height(&format!("[消息内容损坏 #{}]", msg_id), 30, 17.0) + 14.0
+        }
+        Segment::RedBag { summary } => {
+            let label = format!(
+                "[红包] {}",
+                if summary.is_empty() {
+                    "(无摘要)"
+                } else {
+                    summary.as_str()
+                }
+            );
+            estimated_text_height(&label, 28, 18.0) + 12.0
+        }
+        Segment::Call {
+            call_type,
+            duration,
+            summary,
+        } => {
+            let label = format!("[通话] type={} {}s {}", call_type, duration, summary);
+            estimated_text_height(&label, 28, 18.0) + 12.0
+        }
+    }
+}
+
 fn estimate_message_height(
     msg: &Message,
     show_media: bool,
     day_change: bool,
     raw_views: &HashSet<String>,
+    expanded_nodes: &HashSet<String>,
+    cache_limits: &HashMap<String, usize>,
 ) -> Pixels {
     let mut h = 18.0; // 消息行内边距
     if day_change {
@@ -1360,92 +1828,97 @@ fn estimate_message_height(
                     estimated_text_height(&label, 34, 17.0) + 12.0
                 }
             }
-            Segment::Reply { summary, inner, .. } => {
-                let body_h = if summary.is_empty() {
-                    inner
-                        .iter()
-                        .take(4)
-                        .map(|inner_seg| match inner_seg {
-                            Segment::Image {
-                                md5,
-                                file_name,
-                                local_path,
-                                width,
-                                height,
-                                ..
-                            } => {
-                                let exists = show_media && local_path.is_some();
-                                if exists {
-                                    158.0
-                                } else {
-                                    let label = format!(
-                                        "[图片] {} · {}x{} · md5={}",
-                                        if file_name.is_empty() {
-                                            "(未命名)"
-                                        } else {
-                                            file_name.as_str()
-                                        },
-                                        width,
-                                        height,
-                                        md5
-                                    );
-                                    estimated_text_height(&label, 30, 17.0) + 12.0
-                                }
-                            }
-                            Segment::Text { text, .. } | Segment::RichText { text } => {
-                                estimated_text_height(text, 26, 18.0)
-                            }
-                            Segment::File { name, .. } => {
-                                estimated_text_height(&format!("[文件] {}", name), 26, 18.0) + 4.0
-                            }
-                            Segment::Voice { file_name, .. } => {
-                                estimated_text_height(&format!("[语音] {}", file_name), 26, 18.0)
-                            }
-                            _ => 44.0,
-                        })
-                        .sum::<f32>()
-                        + 8.0
-                } else {
-                    estimated_text_height(summary, 28, 18.0)
-                };
-                body_h + 44.0
-            }
+            Segment::Reply { .. } => estimate_cached_segment_height(
+                seg,
+                msg.msg_id,
+                si,
+                show_media,
+                raw_views,
+                expanded_nodes,
+                cache_limits,
+                0,
+            ),
             Segment::GrayTip { text } => estimated_text_height(text, 40, 17.0) + 8.0,
-            Segment::Forward { json } => {
+            Segment::Forward {
+                json,
+                cached,
+                cache_truncated,
+            } => {
                 if raw_views.contains(&raw_key) {
-                    estimated_text_height(json, 50, 17.0) + 58.0
+                    let pretty = pretty_detail_content(json);
+                    estimated_text_height(&pretty, 42, 17.0) + 70.0
                 } else {
                     let card = parse_forward_card(json);
-                    let rows_h: f32 = card
-                        .entries
-                        .iter()
-                        .map(|(label, value)| {
-                            estimated_text_height(&format!("{label}：{value}"), 34, 18.0) + 2.0
-                        })
-                        .sum();
-                    estimated_text_height(&card.title, 32, 19.0) + rows_h + 58.0
-                }
-            }
-            Segment::Ark { xml, .. } => {
-                if raw_views.contains(&raw_key) {
-                    estimated_text_height(xml, 50, 17.0) + 58.0
-                } else {
-                    let card = parse_ark_card(xml);
-                    let rows_h: f32 = card
-                        .entries
-                        .iter()
-                        .map(|(sender, content)| {
-                            let line = if sender.is_empty() {
-                                content.clone()
-                            } else {
-                                format!("{sender}: {content}")
-                            };
-                            estimated_text_height(&line, 30, 19.0) + 2.0
-                        })
-                        .sum();
+                    let visible = cached_visible_count(cache_limits, &raw_key, cached.len());
+                    let (rows_h, footer_h) = if cached.is_empty() {
+                        let rows = card
+                            .entries
+                            .iter()
+                            .map(|(label, value)| {
+                                estimated_text_height(&format!("{label}：{value}"), 34, 18.0) + 2.0
+                            })
+                            .sum();
+                        (rows, optional_text_height(&card.footer, 34, 16.0))
+                    } else {
+                        let cached_h = estimate_cached_messages_height(
+                            cached,
+                            &raw_key,
+                            show_media,
+                            raw_views,
+                            expanded_nodes,
+                            cache_limits,
+                            0,
+                        );
+                        (cached_h, cached_list_footer_height(cached.len(), visible))
+                    };
                     estimated_text_height(&card.title, 32, 19.0)
                         + rows_h
-                        + estimated_text_height(&card.footer, 34, 16.0)
+                        + footer_h
+                        + if *cache_truncated { 20.0 } else { 0.0 }
+                        + 58.0
+                }
+            }
+            Segment::Ark {
+                xml,
+                cached,
+                cache_truncated,
+                ..
+            } => {
+                if raw_views.contains(&raw_key) {
+                    estimated_text_height(xml, 42, 17.0) + 70.0
+                } else {
+                    let card = parse_ark_card(xml);
+                    let visible = cached_visible_count(cache_limits, &raw_key, cached.len());
+                    let (rows_h, footer_h) = if cached.is_empty() {
+                        let rows = card
+                            .entries
+                            .iter()
+                            .map(|(sender, content)| {
+                                let line = if sender.is_empty() {
+                                    content.clone()
+                                } else {
+                                    format!("{sender}: {content}")
+                                };
+                                estimated_text_height(&line, 30, 19.0) + 2.0
+                            })
+                            .sum();
+                        (rows, optional_text_height(&card.footer, 34, 16.0))
+                    } else {
+                        let cached_h = estimate_cached_messages_height(
+                            cached,
+                            &raw_key,
+                            show_media,
+                            raw_views,
+                            expanded_nodes,
+                            cache_limits,
+                            0,
+                        );
+                        (cached_h, cached_list_footer_height(cached.len(), visible))
+                    };
+                    estimated_text_height(&card.title, 32, 19.0)
+                        + rows_h
+                        + footer_h
+                        + if *cache_truncated { 20.0 } else { 0.0 }
                         + 58.0
                 }
             }
@@ -1454,7 +1927,7 @@ fn estimate_message_height(
                 md5,
                 size,
                 local_path,
-                ..
+                raw_local_path,
             } => {
                 let title = format!(
                     "[文件] {}",
@@ -1468,11 +1941,8 @@ fn estimate_message_height(
                 let mut card_h = estimated_text_height(&title, 28, 19.0)
                     + estimated_text_height(&meta, 36, 17.0)
                     + 18.0;
-                if let Some(p) = local_path.as_ref() {
-                    card_h += estimated_text_height(p, 36, 17.0) + 6.0;
-                    if !p.is_empty() {
-                        card_h += 34.0;
-                    }
+                if let Some(p) = local_path.as_ref().or(raw_local_path.as_ref()) {
+                    card_h += estimated_text_height(p, 36, 17.0) + 40.0;
                 }
                 card_h
             }
@@ -1517,6 +1987,8 @@ fn estimate_message_height(
                 height,
                 duration,
                 local_path,
+                thumb_path,
+                raw_local_path,
                 ..
             } => {
                 let title = format!(
@@ -1530,19 +2002,20 @@ fn estimate_message_height(
                     height,
                     duration.unwrap_or(0)
                 );
+                let path_text = local_path.as_ref().or(raw_local_path.as_ref());
                 let meta = format!(
                     "md5={}{}",
                     md5,
-                    local_path
-                        .as_ref()
-                        .map(|p| format!(" · {}", p))
-                        .unwrap_or_default()
+                    path_text.map(|p| format!(" · {}", p)).unwrap_or_default()
                 );
                 let mut card_h = estimated_text_height(&title, 28, 19.0)
                     + estimated_text_height(&meta, 34, 17.0)
                     + 10.0;
-                if local_path.is_some() {
-                    card_h += 36.0;
+                if show_media && thumb_path.is_some() {
+                    card_h += 158.0;
+                }
+                if let Some(p) = path_text {
+                    card_h += estimated_text_height(p, 36, 17.0) + 40.0;
                 }
                 card_h
             }
@@ -1666,6 +2139,8 @@ pub struct ViewerApp {
     last_db_available: bool,
     last_media_available: bool,
     raw_card_views: HashSet<String>,
+    expanded_forward_nodes: HashSet<String>,
+    cached_visible_counts: HashMap<String, usize>,
     card_view_rev: u64,
     playing_voice_key: Option<String>,
     decoding_voice_key: Option<String>,
@@ -1783,6 +2258,8 @@ impl ViewerApp {
             last_db_available,
             last_media_available,
             raw_card_views: HashSet::new(),
+            expanded_forward_nodes: HashSet::new(),
+            cached_visible_counts: HashMap::new(),
             card_view_rev: 0,
             playing_voice_key: None,
             decoding_voice_key: None,
@@ -2009,6 +2486,8 @@ impl ViewerApp {
                         view.show_search_results = false;
                         view.highlight_msg_id = None;
                         view.raw_card_views.clear();
+                        view.expanded_forward_nodes.clear();
+                        view.cached_visible_counts.clear();
                         view.card_view_rev = view.card_view_rev.wrapping_add(1);
                         view.current_db_path = Some(path.clone());
                         view.current_nt_data = nt_data.clone();
@@ -2921,6 +3400,7 @@ impl ViewerApp {
                 match result {
                     Ok((session, page)) => {
                         view.state.error = None;
+                        view.clear_card_view_state();
                         view.state.apply_selected_page(session, page);
                         view.message_scroll.scroll_to_bottom();
                     }
@@ -3020,6 +3500,7 @@ impl ViewerApp {
                 }
                 match result {
                     Ok((session, target)) => {
+                        view.clear_card_view_state();
                         let ix = view
                             .state
                             .apply_open_at_message(session, msg_id, timestamp, target);
@@ -3043,10 +3524,36 @@ impl ViewerApp {
         cx.notify();
     }
 
+    fn clear_card_view_state(&mut self) {
+        self.raw_card_views.clear();
+        self.expanded_forward_nodes.clear();
+        self.cached_visible_counts.clear();
+        self.card_view_rev = self.card_view_rev.wrapping_add(1);
+        self.size_cache = None;
+    }
+
     fn toggle_raw_card(&mut self, key: String, cx: &mut Context<Self>) {
         if !self.raw_card_views.remove(&key) {
             self.raw_card_views.insert(key);
         }
+        self.card_view_rev = self.card_view_rev.wrapping_add(1);
+        self.size_cache = None;
+        cx.notify();
+    }
+
+    fn toggle_forward_node(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.expanded_forward_nodes.remove(&key) {
+            self.expanded_forward_nodes.insert(key);
+        }
+        self.card_view_rev = self.card_view_rev.wrapping_add(1);
+        self.size_cache = None;
+        cx.notify();
+    }
+
+    fn show_more_cached(&mut self, key: String, total: usize, cx: &mut Context<Self>) {
+        let current = cached_visible_count(&self.cached_visible_counts, &key, total);
+        let next = (current + CACHED_PAGE_SIZE).min(total);
+        self.cached_visible_counts.insert(key, next);
         self.card_view_rev = self.card_view_rev.wrapping_add(1);
         self.size_cache = None;
         cx.notify();
@@ -3129,13 +3636,38 @@ impl ViewerApp {
     }
 
     fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
-        match reveal_in_file_manager(path) {
+        let display = path.display().to_string();
+        let path_buf = path.to_path_buf();
+        self.state.status = format!("正在文件管理器中定位: {display}");
+        self.state.error = None;
+        cx.notify();
+        let task = cx.background_spawn(async move { reveal_in_file_manager(&path_buf) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(()) => {
+                        view.state.status = format!("已在文件管理器中定位: {display}");
+                        view.state.error = None;
+                    }
+                    Err(e) => {
+                        view.state.error = Some(format!("打开文件管理器失败: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match open_with_default_app(path) {
             Ok(()) => {
-                self.state.status = format!("已在文件管理器中定位: {}", path.display());
+                self.state.status = format!("已使用默认程序打开: {}", path.display());
                 self.state.error = None;
             }
             Err(e) => {
-                self.state.error = Some(format!("打开文件管理器失败: {e}"));
+                self.state.error = Some(format!("打开文件失败: {e}"));
             }
         }
         cx.notify();
@@ -3679,7 +4211,14 @@ impl ViewerApp {
                 .map(|prev| prev.date_bucket != msg.date_bucket)
                 .unwrap_or(true);
         let show_media = self.state.show_media;
-        let height = estimate_message_height(msg, show_media, day_change, &self.raw_card_views);
+        let height = estimate_message_height(
+            msg,
+            show_media,
+            day_change,
+            &self.raw_card_views,
+            &self.expanded_forward_nodes,
+            &self.cached_visible_counts,
+        );
         let is_system = msg.sender_uid.is_empty() && !msg.is_self;
         let who = if msg.is_self {
             "我".to_string()
@@ -3793,6 +4332,8 @@ impl ViewerApp {
                     si,
                     show_media,
                     &self.raw_card_views,
+                    &self.expanded_forward_nodes,
+                    &self.cached_visible_counts,
                     VoiceUiState {
                         playing: self.playing_voice_key.as_deref(),
                         decoding: self.decoding_voice_key.as_deref(),
@@ -3814,12 +4355,133 @@ impl ViewerApp {
         row.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_cached_message(
+        msg: &CachedMessage,
+        key: String,
+        show_media: bool,
+        raw_views: &HashSet<String>,
+        expanded_nodes: &HashSet<String>,
+        cache_limits: &HashMap<String, usize>,
+        voice_state: VoiceUiState<'_>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expanded = expanded_nodes.contains(&key);
+        let toggle_key = key.clone();
+        let sender = cached_sender_label(msg);
+        let preview = cached_preview_text(msg);
+        let header_label = if msg.time > 0 {
+            format!("{} · {}", sender, fmt_timestamp(msg.time))
+        } else {
+            sender
+        };
+        let mut card = div()
+            .id(format!("fwd-node-{}", key))
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(rgb(theme::CARD))
+            .overflow_hidden();
+        let header = div()
+            .id(format!("fwd-node-head-{}", key))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .hover(|this| this.bg(rgb(theme::HOVER)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.toggle_forward_node(toggle_key.clone(), cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(theme::ACCENT))
+                    .child(if expanded { "▾" } else { "▸" }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(160.))
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::ACCENT))
+                    .child(header_label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT))
+                    .child(preview),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(theme::SUBTLE))
+                    .child(if expanded { "收起" } else { "展开" }),
+            );
+        card = card.child(header);
+        if expanded {
+            let child_id = cached_child_id(&key);
+            let mut segs: Vec<AnyElement> = Vec::new();
+            for (seg_idx, seg) in msg.segments.iter().enumerate() {
+                segs.push(Self::render_segment(
+                    seg,
+                    child_id,
+                    seg_idx,
+                    show_media,
+                    raw_views,
+                    expanded_nodes,
+                    cache_limits,
+                    voice_state,
+                    cx,
+                ));
+            }
+            let mut detail = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .border_t_1()
+                .border_color(rgb(theme::BORDER));
+            if segs.is_empty() {
+                detail = detail.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::MUTED))
+                        .child("缓存中没有可显示的详细内容"),
+                );
+            } else {
+                detail = detail.children(segs);
+            }
+            card = card.child(detail);
+        }
+        card.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_segment(
         seg: &Segment,
         msg_id: i64,
         si: usize,
         show_media: bool,
         raw_views: &HashSet<String>,
+        expanded_nodes: &HashSet<String>,
+        cache_limits: &HashMap<String, usize>,
         voice_state: VoiceUiState<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3993,6 +4655,8 @@ impl ViewerApp {
                             si + 1000 + idx,
                             show_media,
                             raw_views,
+                            expanded_nodes,
+                            cache_limits,
                             voice_state,
                             cx,
                         ));
@@ -4014,7 +4678,7 @@ impl ViewerApp {
                 md5,
                 size,
                 local_path,
-                ..
+                raw_local_path,
             } => {
                 let title = format!(
                     "[文件] {}",
@@ -4025,7 +4689,7 @@ impl ViewerApp {
                     }
                 );
                 let meta = format!("{} · md5={}", human_size(*size), md5);
-                let existing = local_path.as_ref().map(PathBuf::from);
+                let path_text = local_path.clone().or_else(|| raw_local_path.clone());
                 let mut card = div()
                     .flex()
                     .flex_col()
@@ -4043,7 +4707,7 @@ impl ViewerApp {
                             .whitespace_normal()
                             .child(meta),
                     );
-                if let Some(p) = local_path.as_ref() {
+                if let Some(p) = path_text.as_ref() {
                     card = card.child(div().w_full().whitespace_normal().child(selectable_text(
                         format!("file-path-{}-{}", msg_id, si),
                         p.clone(),
@@ -4052,36 +4716,30 @@ impl ViewerApp {
                         17.0,
                     )));
                 }
-                if let Some(path) = existing {
-                    let reveal_path = path.clone();
-                    let copy_path = path.display().to_string();
-                    card = card.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new(format!("file-reveal-{}-{}", msg_id, si))
-                                    .small()
-                                    .label("在文件夹中显示")
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.reveal_path(&reveal_path, cx);
-                                        cx.stop_propagation();
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("file-copy-{}-{}", msg_id, si))
-                                    .small()
-                                    .ghost()
-                                    .label("复制路径")
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.copy_text(copy_path.clone(), cx);
-                                        cx.stop_propagation();
-                                    })),
-                            ),
+                if let Some(p) = path_text {
+                    let reveal_path = PathBuf::from(&p);
+                    let copy_path = p.clone();
+                    let mut actions = div().flex().flex_row().flex_wrap().items_center().gap_1();
+                    actions = actions.child(
+                        Button::new(format!("file-reveal-{}-{}", msg_id, si))
+                            .small()
+                            .label("在文件夹中显示")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.reveal_path(&reveal_path, cx);
+                                cx.stop_propagation();
+                            })),
                     );
+                    actions = actions.child(
+                        Button::new(format!("file-copy-{}-{}", msg_id, si))
+                            .small()
+                            .ghost()
+                            .label("复制路径")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.copy_text(copy_path.clone(), cx);
+                                cx.stop_propagation();
+                            })),
+                    );
+                    card = card.child(actions);
                 }
                 card.into_any_element()
             }
@@ -4210,6 +4868,8 @@ impl ViewerApp {
                 height,
                 duration,
                 local_path,
+                thumb_path,
+                raw_local_path,
                 ..
             } => {
                 let title = format!(
@@ -4223,15 +4883,16 @@ impl ViewerApp {
                     height,
                     duration.unwrap_or(0)
                 );
+                let path_text = local_path.clone().or_else(|| raw_local_path.clone());
+                let video_path = path_text.as_ref().map(PathBuf::from);
                 let meta = format!(
                     "md5={}{}",
                     md5,
-                    local_path
+                    path_text
                         .as_ref()
                         .map(|p| format!(" · {}", p))
                         .unwrap_or_default()
                 );
-                let existing = local_path.as_ref().map(PathBuf::from);
                 let mut card = div()
                     .flex()
                     .flex_col()
@@ -4240,7 +4901,30 @@ impl ViewerApp {
                     .rounded_md()
                     .bg(rgb(theme::CARD))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::BORDER));
+                if show_media {
+                    if let Some(thumb) = thumb_path.as_ref().map(PathBuf::from) {
+                        let thumb_img = img(thumb)
+                            .id(format!("video-thumb-{}-{}", msg_id, si))
+                            .w(px(220.))
+                            .h(px(140.))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .object_fit(ObjectFit::Contain);
+                        if let Some(video) = video_path.clone() {
+                            card = card.child(thumb_img.cursor_pointer().on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    this.open_path(&video, cx);
+                                    cx.stop_propagation();
+                                },
+                            )));
+                        } else {
+                            card = card.child(thumb_img);
+                        }
+                    }
+                }
+                card = card
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
@@ -4249,7 +4933,7 @@ impl ViewerApp {
                             .whitespace_normal()
                             .child(meta),
                     );
-                if let Some(p) = local_path.as_ref() {
+                if let Some(p) = path_text.as_ref() {
                     card = card.child(div().w_full().whitespace_normal().child(selectable_text(
                         format!("video-path-{}-{}", msg_id, si),
                         p.clone(),
@@ -4258,36 +4942,41 @@ impl ViewerApp {
                         17.0,
                     )));
                 }
-                if let Some(path) = existing {
+                if let Some(p) = path_text {
+                    let path = video_path.unwrap_or_else(|| PathBuf::from(&p));
+                    let open_path = path.clone();
                     let reveal_path = path.clone();
-                    let copy_path = path.display().to_string();
-                    card = card.child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new(format!("video-reveal-{}-{}", msg_id, si))
-                                    .small()
-                                    .label("在文件夹中显示")
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.reveal_path(&reveal_path, cx);
-                                        cx.stop_propagation();
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("video-copy-{}-{}", msg_id, si))
-                                    .small()
-                                    .ghost()
-                                    .label("复制视频路径")
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.copy_text(copy_path.clone(), cx);
-                                        cx.stop_propagation();
-                                    })),
-                            ),
+                    let copy_path = p.clone();
+                    let mut actions = div().flex().flex_row().flex_wrap().items_center().gap_1();
+                    actions = actions.child(
+                        Button::new(format!("video-open-{}-{}", msg_id, si))
+                            .small()
+                            .label("打开视频")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.open_path(&open_path, cx);
+                                cx.stop_propagation();
+                            })),
                     );
+                    actions = actions.child(
+                        Button::new(format!("video-reveal-{}-{}", msg_id, si))
+                            .small()
+                            .label("在文件夹中显示")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.reveal_path(&reveal_path, cx);
+                                cx.stop_propagation();
+                            })),
+                    );
+                    actions = actions.child(
+                        Button::new(format!("video-copy-{}-{}", msg_id, si))
+                            .small()
+                            .ghost()
+                            .label("复制视频路径")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.copy_text(copy_path.clone(), cx);
+                                cx.stop_propagation();
+                            })),
+                    );
+                    card = card.child(actions);
                 }
                 card.into_any_element()
             }
@@ -4319,7 +5008,11 @@ impl ViewerApp {
                     pack_id
                 ))
                 .into_any_element(),
-            Segment::Forward { json } => {
+            Segment::Forward {
+                json,
+                cached,
+                cache_truncated,
+            } => {
                 let raw_key = format!("{}:{}", msg_id, si);
                 let show_raw = raw_views.contains(&raw_key);
                 let key_for_toggle = raw_key.clone();
@@ -4373,28 +5066,97 @@ impl ViewerApp {
                                     .child("卡片消息"),
                             ),
                     );
-                    for (idx, (label, value)) in parsed.entries.iter().enumerate() {
-                        let text = if label.is_empty() {
-                            value.clone()
+                    if cached.is_empty() {
+                        for (idx, (label, value)) in parsed.entries.iter().enumerate() {
+                            let text = if label.is_empty() {
+                                value.clone()
+                            } else {
+                                format!("{}：{}", label, value)
+                            };
+                            card = card.child(div().w_full().whitespace_normal().child(
+                                selectable_text(
+                                    format!("forward-row-{}-{}-{}", msg_id, si, idx),
+                                    text,
+                                    theme::TEXT,
+                                    13.0,
+                                    19.0,
+                                ),
+                            ));
+                        }
+                        if !parsed.footer.is_empty() {
+                            card = card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .whitespace_normal()
+                                    .child(parsed.footer.clone()),
+                            );
+                        }
+                    } else {
+                        let visible = cached_visible_count(cache_limits, &raw_key, cached.len());
+                        let total = cached.len();
+                        let remaining = total.saturating_sub(visible);
+                        let mut nodes: Vec<AnyElement> = Vec::new();
+                        for (idx, cmsg) in cached.iter().take(visible).enumerate() {
+                            nodes.push(Self::render_cached_message(
+                                cmsg,
+                                cached_row_key(&raw_key, idx),
+                                show_media,
+                                raw_views,
+                                expanded_nodes,
+                                cache_limits,
+                                voice_state,
+                                cx,
+                            ));
+                        }
+                        card = card.child(div().w_full().flex().flex_col().gap_1().children(nodes));
+                        let summary = format!(
+                            "共 {} 条缓存消息 · 已显示 {}/{} · 点击单条展开详情",
+                            total, visible, total
+                        );
+                        if remaining > 0 {
+                            let more_key = raw_key.clone();
+                            card = card.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(summary),
+                                    )
+                                    .child(
+                                        Button::new(format!("forward-more-{}-{}", msg_id, si))
+                                            .small()
+                                            .label(format!("显示更多（剩余 {} 条）", remaining))
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.show_more_cached(
+                                                        more_key.clone(),
+                                                        total,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                },
+                                            )),
+                                    ),
+                            );
                         } else {
-                            format!("{}：{}", label, value)
-                        };
-                        card =
-                            card.child(div().w_full().whitespace_normal().child(selectable_text(
-                                format!("forward-row-{}-{}-{}", msg_id, si, idx),
-                                text,
-                                theme::TEXT,
-                                13.0,
-                                19.0,
-                            )));
+                            card = card.child(
+                                div().text_xs().text_color(rgb(theme::MUTED)).child(summary),
+                            );
+                        }
                     }
-                    if !parsed.footer.is_empty() {
+                    if *cache_truncated {
                         card = card.child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(theme::MUTED))
-                                .whitespace_normal()
-                                .child(parsed.footer.clone()),
+                                .child("缓存记录过多，仅解析了部分内容"),
                         );
                     }
                 }
@@ -4435,7 +5197,12 @@ impl ViewerApp {
                 );
                 card.into_any_element()
             }
-            Segment::Ark { xml, .. } => {
+            Segment::Ark {
+                xml,
+                cached,
+                cache_truncated,
+                ..
+            } => {
                 let raw_key = format!("{}:{}", msg_id, si);
                 let show_raw = raw_views.contains(&raw_key);
                 let key_for_toggle = raw_key.clone();
@@ -4493,57 +5260,127 @@ impl ViewerApp {
                                     }),
                             ),
                     );
-                    for (idx, (sender, content)) in parsed.entries.iter().enumerate() {
-                        if parsed.is_chat_record && !sender.is_empty() {
-                            card = card.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_row()
-                                    .items_start()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .w(px(92.))
-                                            .flex_none()
-                                            .truncate()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme::ACCENT))
-                                            .child(sender.clone()),
-                                    )
-                                    .child(div().flex_1().min_w(px(0.)).child(selectable_text(
-                                        format!("ark-chat-{}-{}-{}", msg_id, si, idx),
-                                        content.clone(),
+                    if cached.is_empty() {
+                        for (idx, (sender, content)) in parsed.entries.iter().enumerate() {
+                            if parsed.is_chat_record && !sender.is_empty() {
+                                card = card.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(92.))
+                                                .flex_none()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme::ACCENT))
+                                                .child(sender.clone()),
+                                        )
+                                        .child(div().flex_1().min_w(px(0.)).child(
+                                            selectable_text(
+                                                format!("ark-chat-{}-{}-{}", msg_id, si, idx),
+                                                content.clone(),
+                                                theme::TEXT,
+                                                13.0,
+                                                19.0,
+                                            ),
+                                        )),
+                                );
+                            } else {
+                                let text = if sender.is_empty() {
+                                    content.clone()
+                                } else {
+                                    format!("{}: {}", sender, content)
+                                };
+                                card = card.child(div().w_full().whitespace_normal().child(
+                                    selectable_text(
+                                        format!("ark-row-{}-{}-{}", msg_id, si, idx),
+                                        text,
                                         theme::TEXT,
                                         13.0,
                                         19.0,
-                                    ))),
+                                    ),
+                                ));
+                            }
+                        }
+                        if !parsed.footer.is_empty() {
+                            card = card.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::MUTED))
+                                    .whitespace_normal()
+                                    .child(parsed.footer.clone()),
                             );
-                        } else {
-                            let text = if sender.is_empty() {
-                                content.clone()
-                            } else {
-                                format!("{}: {}", sender, content)
-                            };
-                            card = card.child(div().w_full().whitespace_normal().child(
-                                selectable_text(
-                                    format!("ark-row-{}-{}-{}", msg_id, si, idx),
-                                    text,
-                                    theme::TEXT,
-                                    13.0,
-                                    19.0,
-                                ),
+                        }
+                    } else {
+                        let visible = cached_visible_count(cache_limits, &raw_key, cached.len());
+                        let total = cached.len();
+                        let remaining = total.saturating_sub(visible);
+                        let mut nodes: Vec<AnyElement> = Vec::new();
+                        for (idx, cmsg) in cached.iter().take(visible).enumerate() {
+                            nodes.push(Self::render_cached_message(
+                                cmsg,
+                                cached_row_key(&raw_key, idx),
+                                show_media,
+                                raw_views,
+                                expanded_nodes,
+                                cache_limits,
+                                voice_state,
+                                cx,
                             ));
                         }
+                        card = card.child(div().w_full().flex().flex_col().gap_1().children(nodes));
+                        let summary = format!(
+                            "共 {} 条缓存消息 · 已显示 {}/{} · 点击单条展开详情",
+                            total, visible, total
+                        );
+                        if remaining > 0 {
+                            let more_key = raw_key.clone();
+                            card = card.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(theme::MUTED))
+                                            .child(summary),
+                                    )
+                                    .child(
+                                        Button::new(format!("ark-more-{}-{}", msg_id, si))
+                                            .small()
+                                            .label(format!("显示更多（剩余 {} 条）", remaining))
+                                            .on_click(cx.listener(
+                                                move |this, _: &ClickEvent, _, cx| {
+                                                    this.show_more_cached(
+                                                        more_key.clone(),
+                                                        total,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                },
+                                            )),
+                                    ),
+                            );
+                        } else {
+                            card = card.child(
+                                div().text_xs().text_color(rgb(theme::MUTED)).child(summary),
+                            );
+                        }
                     }
-                    if !parsed.footer.is_empty() {
+                    if *cache_truncated {
                         card = card.child(
                             div()
                                 .text_xs()
                                 .text_color(rgb(theme::MUTED))
-                                .whitespace_normal()
-                                .child(parsed.footer.clone()),
+                                .child("缓存记录过多，仅解析了部分内容"),
                         );
                     }
                 }
@@ -5076,8 +5913,14 @@ impl ViewerApp {
                             .get(ix.saturating_sub(1))
                             .map(|prev| prev.date_bucket != msg.date_bucket)
                             .unwrap_or(true);
-                    let h =
-                        estimate_message_height(msg, show_media, day_change, &self.raw_card_views);
+                    let h = estimate_message_height(
+                        msg,
+                        show_media,
+                        day_change,
+                        &self.raw_card_views,
+                        &self.expanded_forward_nodes,
+                        &self.cached_visible_counts,
+                    );
                     sizes.push(size(px(0.), h));
                 }
                 let sizes = Rc::new(sizes);
@@ -5506,5 +6349,96 @@ impl Render for ViewerApp {
         }
 
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qq_core::model::SessionId;
+
+    fn cached_text_msg(id: i64) -> CachedMessage {
+        CachedMessage {
+            msg_id: id,
+            seq: id,
+            sender_name: "Alice".into(),
+            segments: vec![Segment::Text {
+                text: "hello".into(),
+                at_qq: None,
+                at_uid: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn message_with_segments(segments: Vec<Segment>) -> Message {
+        Message {
+            msg_id: 1,
+            seq: 1,
+            session: SessionId {
+                table: "c2c_msg_table".into(),
+                chat_id: 10,
+                peer_uid: "u_alice".into(),
+                peer_qq: 1001,
+            },
+            time: 1000,
+            date_bucket: 0,
+            sender_uid: "u_me".into(),
+            sender_qq: 1,
+            sender_name: "Me".into(),
+            sender_card: String::new(),
+            is_self: true,
+            outer_type: 0,
+            chat_type: 1,
+            segments,
+        }
+    }
+
+    #[test]
+    fn reply_inner_forward_cache_height_is_not_tiny() {
+        let raw = HashSet::new();
+        let expanded = HashSet::new();
+        let limits = HashMap::new();
+        let cached: Vec<CachedMessage> = (0..10).map(cached_text_msg).collect();
+        let ark = Segment::Ark {
+            xml: String::new(),
+            name: String::new(),
+            cached,
+            cache_truncated: false,
+        };
+        let reply = Segment::Reply {
+            target_msg_id: 2,
+            target_seq: 2,
+            target_time: 1000,
+            summary: String::new(),
+            sender_name: "Alice".into(),
+            inner: vec![ark],
+        };
+        let seg_h =
+            estimate_cached_segment_height(&reply, 1, 0, false, &raw, &expanded, &limits, 0);
+        // 10 条缓存消息至少 10*32px，旧实现只有 44px
+        assert!(seg_h > 300.0, "reply inner card height too small: {seg_h}");
+        let msg = message_with_segments(vec![reply]);
+        let total = estimate_message_height(&msg, false, false, &raw, &expanded, &limits);
+        assert!(total > px(300.0));
+    }
+
+    #[test]
+    fn cached_rows_are_compact_and_paginated() {
+        let raw = HashSet::new();
+        let expanded = HashSet::new();
+        let cached: Vec<CachedMessage> = (0..120).map(cached_text_msg).collect();
+        let limits = HashMap::new();
+        // 默认只渲染 50 条，每行 28px 头部 + 4px 间距
+        assert_eq!(
+            estimate_cached_messages_height(&cached, "k", false, &raw, &expanded, &limits, 0),
+            50.0 * 32.0
+        );
+        let mut limits = HashMap::new();
+        limits.insert("k".to_string(), CACHED_PAGE_SIZE * 2);
+        assert_eq!(
+            estimate_cached_messages_height(&cached, "k", false, &raw, &expanded, &limits, 0),
+            100.0 * 32.0
+        );
     }
 }

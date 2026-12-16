@@ -329,8 +329,10 @@ fn apply_segment(seg: &mut Segment, idx: &MediaIndex) {
         }
         Segment::Video {
             md5,
+            thumb_md5,
             file_name,
             local_path,
+            thumb_path,
             raw_local_path,
             ..
         } => {
@@ -341,10 +343,23 @@ fn apply_segment(seg: &mut Segment, idx: &MediaIndex) {
             {
                 *local_path = Some(p.to_string_lossy().to_string());
             }
+            let thumb = idx
+                .find_by_md5_kinds(thumb_md5, &[MediaKind::Image])
+                .or_else(|| idx.find_by_md5_kinds(md5, &[MediaKind::Image]));
+            if let Some(p) = thumb {
+                *thumb_path = Some(p.to_string_lossy().to_string());
+            }
         }
         Segment::Reply { inner, .. } => {
             for s in inner.iter_mut() {
                 apply_segment(s, idx);
+            }
+        }
+        Segment::Ark { cached, .. } | Segment::Forward { cached, .. } => {
+            for msg in cached.iter_mut() {
+                for s in msg.segments.iter_mut() {
+                    apply_segment(s, idx);
+                }
             }
         }
         _ => {}
@@ -446,8 +461,10 @@ mod tests {
 
         let mut v = Segment::Video {
             md5: md5.into(),
+            thumb_md5: md5.into(),
             file_name: String::new(),
             local_path: None,
+            thumb_path: None,
             raw_local_path: None,
             size: 0,
             width: 0,
@@ -455,12 +472,21 @@ mod tests {
             duration: None,
         };
         apply_segment(&mut v, &idx);
-        let Segment::Video { local_path, .. } = &v else {
+        let Segment::Video {
+            local_path,
+            thumb_path,
+            ..
+        } = &v
+        else {
             unreachable!()
         };
         assert_eq!(
             local_path.as_deref(),
             Some(video.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            thumb_path.as_deref(),
+            Some(thumb.to_string_lossy().as_ref())
         );
 
         assert_eq!(
@@ -468,10 +494,64 @@ mod tests {
             Some(thumb.clone()),
             "图片段不应解析到视频"
         );
-        // 仅有视频时图片段不应解析到 mp4
+        // 仅有视频时图片段不应解析到 mp4，视频缩略图也不能回退到非图片文件
         let _ = std::fs::remove_file(&thumb);
         let idx = MediaIndex::build(&dir);
         assert_eq!(idx.resolve_image(None, md5, ""), None);
+        let mut v2 = Segment::Video {
+            md5: md5.into(),
+            thumb_md5: md5.into(),
+            file_name: String::new(),
+            local_path: None,
+            thumb_path: None,
+            raw_local_path: None,
+            size: 0,
+            width: 0,
+            height: 0,
+            duration: None,
+        };
+        apply_segment(&mut v2, &idx);
+        let Segment::Video { thumb_path, .. } = &v2 else {
+            unreachable!()
+        };
+        assert_eq!(thumb_path.as_deref(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_media_recursively_inside_cached_segments() {
+        let dir = std::env::temp_dir().join(format!("qq-media-nested-{}", std::process::id()));
+        let sub = dir.join("Pic").join("2026-01").join("Ori");
+        let _ = std::fs::create_dir_all(&sub);
+        let md5 = "abcdef0123456789abcdef0123456789";
+        let img = sub.join(format!("{md5}.jpg"));
+        let _ = std::fs::write(&img, b"x");
+        let idx = MediaIndex::build(&dir);
+        let mut ark = Segment::Ark {
+            xml: String::new(),
+            name: String::new(),
+            cache_truncated: false,
+            cached: vec![crate::model::CachedMessage {
+                segments: vec![Segment::Image {
+                    md5: md5.into(),
+                    file_name: String::new(),
+                    local_path: None,
+                    raw_local_path: None,
+                    size: 0,
+                    width: 0,
+                    height: 0,
+                }],
+                ..Default::default()
+            }],
+        };
+        apply_segment(&mut ark, &idx);
+        let Segment::Ark { cached, .. } = &ark else {
+            unreachable!()
+        };
+        let Segment::Image { local_path, .. } = &cached[0].segments[0] else {
+            unreachable!()
+        };
+        assert_eq!(local_path.as_deref(), Some(img.to_string_lossy().as_ref()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
