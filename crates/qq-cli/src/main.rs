@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use qq_core::key_provider::Passphrase;
 use qq_core::media::{apply_media_index, MediaIndex};
@@ -28,14 +27,17 @@ fn usage() -> &'static str {
   search <session> <keyword> [--kind ...] [--limit N] [--json] [--resolve-media]
   stats [--json] [--segment-sample N]
   segment-types <c2c|group|dataline> [--limit N] [--json]
-  export-html <session> <out.html|out.mhtml> [--kind ...] [--limit N] [--mhtml] [--resolve-media]
+  export-html <session> <out.html|out.mhtml> [--kind ...] [--limit N] [--mhtml]
+              [--resolve-media|--no-media]   （默认解析媒体；.mhtml 扩展名自动使用 MHTML）
   build-search-cache <cache.db> [--clear] [--max-sessions N] [--max-messages N] [--page-size N] [--json]
   search-cache <cache.db> <keyword> [--table c2c|group|dataline] [--chat-id N]
                [--sender-uid U] [--sender-qq N] [--min-time T] [--max-time T] [--limit N] [--json]
 
 说明:
-  session 可以是 40027 会话键（数字）、私聊对端 UID（u_xxx）或会话标题；
-  不指定 --kind 时按 id/uid/标题唯一匹配。"
+  session 可以是 40027 会话键（数字）、QQ 号/群号、私聊对端 UID（u_xxx）或会话标题；
+  按 id/uid/标题唯一匹配，匹配多个时会列出候选，可加 --kind 缩小范围。
+  `--` 之后的参数一律视为位置参数，可用于搜索以 - 开头的关键词，
+  例如: qq-cli search 12345 -- -keyword"
 }
 
 fn main() -> ExitCode {
@@ -81,6 +83,11 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
             "--key-file" => opts.key_file = Some(PathBuf::from(take(&mut i, "--key-file")?)),
             "--nt-data" => opts.nt_data = Some(PathBuf::from(take(&mut i, "--nt-data")?)),
             "--ignore-wal" => opts.ignore_wal = true,
+            // 全局 `--`：结束全局参数解析，其后为命令及其参数
+            "--" => {
+                i += 1;
+                break;
+            }
             "--help" | "-h" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -125,8 +132,10 @@ fn load_key(opts: &GlobalOpts) -> Result<Option<Passphrase>, String> {
     }
     if let Some(val) = std::env::var_os("QQ_NT_KEY") {
         let val = val.to_string_lossy();
-        if !val.trim().is_empty() {
-            return Passphrase::from_input(&val)
+        // 去掉首尾空白/换行（常见于 `export QQ_NT_KEY=$(cat key)` 或复制粘贴）
+        let val = val.trim();
+        if !val.is_empty() {
+            return Passphrase::from_input(val)
                 .map(Some)
                 .map_err(|e| e.to_string());
         }
@@ -180,6 +189,17 @@ fn opt_value(args: &[String], i: &mut usize, name: &str) -> Result<String, Strin
         .ok_or_else(|| format!("{} 需要参数", name))
 }
 
+/// 将位置参数填入第一个空槽；槽已满时报错。
+fn fill_positional(slots: &mut [&mut Option<String>], value: &str) -> Result<(), String> {
+    for slot in slots.iter_mut() {
+        if slot.is_none() {
+            **slot = Some(value.to_string());
+            return Ok(());
+        }
+    }
+    Err(format!("多余的参数 {}", value))
+}
+
 fn parse_kind(s: &str) -> Result<SessionKind, String> {
     match s.to_lowercase().as_str() {
         "c2c" | "private" | "私聊" => Ok(SessionKind::C2c),
@@ -195,49 +215,122 @@ fn find_session(
     kind: Option<SessionKind>,
 ) -> Result<Session, String> {
     let sessions = db.list_sessions().map_err(|e| e.to_string())?;
+    select_session(&sessions, selector, kind)
+}
+
+fn kind_name(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::C2c => "c2c",
+        SessionKind::Group => "group",
+        SessionKind::Dataline => "dataline",
+        SessionKind::Unknown => "unknown",
+    }
+}
+
+/// 多匹配时的错误信息，附带候选列表（最多列出 20 个）。
+fn ambiguous_error(what: &str, selector: &str, matches: &[&Session]) -> String {
+    const MAX_LIST: usize = 20;
+    let mut msg = format!(
+        "{} {} 匹配多个会话（{} 个），请使用 --kind 或更精确的选择器：",
+        what,
+        selector,
+        matches.len()
+    );
+    for s in matches.iter().take(MAX_LIST) {
+        msg.push_str(&format!(
+            "\n  {:<9} chat_id={} peer={} title={}",
+            kind_name(s.kind),
+            s.id.chat_id,
+            s.id.peer_uid,
+            s.title
+        ));
+    }
+    if matches.len() > MAX_LIST {
+        msg.push_str(&format!("\n  …（另有 {} 个）", matches.len() - MAX_LIST));
+    }
+    msg
+}
+
+/// 按选择器在会话列表中唯一匹配；任何一级出现多个候选都报错并列出候选，不静默取第一个。
+fn select_session(
+    sessions: &[Session],
+    selector: &str,
+    kind: Option<SessionKind>,
+) -> Result<Session, String> {
     let filt: Vec<&Session> = sessions
         .iter()
         .filter(|s| kind.map(|k| s.kind == k).unwrap_or(true))
         .collect();
-    if let Ok(id) = selector.parse::<i64>() {
-        // 优先精确会话键；若有多个表同 id，优先 c2c/group 非 damaged? 这里按 kind 过滤后取第一个
-        let by_id: Vec<&&Session> = filt.iter().filter(|s| s.id.chat_id == id).collect();
-        if by_id.len() == 1 {
-            return Ok((*by_id[0]).clone());
+    let pick = |what: &str, matches: Vec<&Session>| -> Option<Result<Session, String>> {
+        match matches.len() {
+            0 => None,
+            1 => Some(Ok(matches[0].clone())),
+            _ => Some(Err(ambiguous_error(what, selector, &matches))),
         }
-        if by_id.len() > 1 && kind.is_some() {
-            return Ok((*by_id[0]).clone());
+    };
+    if let Ok(id) = selector.parse::<i64>() {
+        // 优先精确会话键（40027）
+        let by_id: Vec<&Session> = filt
+            .iter()
+            .copied()
+            .filter(|s| s.id.chat_id == id)
+            .collect();
+        if let Some(r) = pick("会话键", by_id) {
+            return r;
         }
         // 也可能传入的是 QQ 号/群号
-        let by_qq: Vec<&&Session> = filt
+        let by_qq: Vec<&Session> = filt
             .iter()
+            .copied()
             .filter(|s| s.id.peer_qq == id || s.id.peer_uid == selector)
             .collect();
-        if by_qq.len() == 1 {
-            return Ok((*by_qq[0]).clone());
-        }
-        if by_qq.len() > 1 {
-            return Err(format!("选择器 {} 匹配多个会话，请指定 --kind", selector));
+        if let Some(r) = pick("QQ 号/群号", by_qq) {
+            return r;
         }
     }
-    let by_uid: Vec<&&Session> = filt.iter().filter(|s| s.id.peer_uid == selector).collect();
-    if by_uid.len() == 1 {
-        return Ok((*by_uid[0]).clone());
+    let by_uid: Vec<&Session> = filt
+        .iter()
+        .copied()
+        .filter(|s| s.id.peer_uid == selector)
+        .collect();
+    if let Some(r) = pick("UID", by_uid) {
+        return r;
     }
-    let by_title: Vec<&&Session> = filt.iter().filter(|s| s.title == selector).collect();
-    if by_title.len() == 1 {
-        return Ok((*by_title[0]).clone());
-    }
-    if by_title.len() > 1 {
-        return Err(format!(
-            "标题 {} 匹配多个会话，请使用会话键数字或 --kind",
-            selector
-        ));
+    let by_title: Vec<&Session> = filt
+        .iter()
+        .copied()
+        .filter(|s| s.title == selector)
+        .collect();
+    if let Some(r) = pick("标题", by_title) {
+        return r;
     }
     Err(format!(
         "找不到会话 {}（可先运行 list-sessions 查看会话键）",
         selector
     ))
+}
+
+/// nt_data 媒体根目录：显式 --nt-data，否则为数据库同目录下的 nt_data。
+fn nt_data_root(opts: &GlobalOpts) -> PathBuf {
+    opts.nt_data.clone().unwrap_or_else(|| {
+        opts.db
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("nt_data")
+    })
+}
+
+/// 构建媒体索引；目录不存在时返回 None（`warn` 为真时在 stderr 提示）。
+fn load_media_index(opts: &GlobalOpts, warn: bool) -> Option<MediaIndex> {
+    let root = nt_data_root(opts);
+    if root.is_dir() {
+        Some(MediaIndex::build(&root))
+    } else {
+        if warn {
+            eprintln!("提示: nt_data 目录不存在: {}", root.display());
+        }
+        None
+    }
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
@@ -323,16 +416,11 @@ fn cmd_list_sessions(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
         );
     } else {
         println!(
-            "{:<10} {:>14} {:>10} {:<19} {:<22} {}",
-            "kind", "chat_id", "count", "last_time", "title", "peer"
+            "{:<10} {:>14} {:>10} {:<19} {:<22} peer",
+            "kind", "chat_id", "count", "last_time", "title"
         );
         for s in &sessions {
-            let kind_s = match s.kind {
-                SessionKind::C2c => "c2c",
-                SessionKind::Group => "group",
-                SessionKind::Dataline => "dataline",
-                SessionKind::Unknown => "unknown",
-            };
+            let kind_s = kind_name(s.kind);
             let mut title = s.title.clone();
             if s.damaged {
                 title.push_str(" [部分损坏]");
@@ -402,6 +490,13 @@ fn cmd_dump_session(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
                     _ => e.2 = v,
                 }
             }
+            // `--` 之后全部视为位置参数
+            "--" => {
+                for a in &args[i + 1..] {
+                    fill_positional(&mut [&mut selector], a)?;
+                }
+                break;
+            }
             other if !other.starts_with('-') && selector.is_none() => {
                 selector = Some(other.to_string())
             }
@@ -434,18 +529,7 @@ fn cmd_dump_session(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     };
     let mut messages = page.messages;
     let media_index = if resolve_media {
-        let root = opts.nt_data.clone().unwrap_or_else(|| {
-            opts.db
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("nt_data")
-        });
-        if root.is_dir() {
-            Some(MediaIndex::build(&root))
-        } else {
-            eprintln!("提示: nt_data 目录不存在: {}", root.display());
-            None
-        }
+        load_media_index(opts, true)
     } else {
         None
     };
@@ -703,6 +787,13 @@ fn cmd_search(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
                         .map_err(|_| "--max-time 需要整数".to_string())?,
                 )
             }
+            // `--` 之后全部视为位置参数（可搜索以 - 开头的关键词）
+            "--" => {
+                for a in &args[i + 1..] {
+                    fill_positional(&mut [&mut selector, &mut keyword], a)?;
+                }
+                break;
+            }
             other if !other.starts_with('-') && selector.is_none() => {
                 selector = Some(other.to_string())
             }
@@ -721,14 +812,7 @@ fn cmd_search(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
         .search_session(&session, &filter, limit)
         .map_err(|e| e.to_string())?;
     if resolve_media {
-        let root = opts.nt_data.clone().unwrap_or_else(|| {
-            opts.db
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("nt_data")
-        });
-        if root.is_dir() {
-            let idx = MediaIndex::build(&root);
+        if let Some(idx) = load_media_index(opts, false) {
             for m in hits.iter_mut() {
                 apply_media_index(m, &idx);
             }
@@ -771,8 +855,10 @@ fn cmd_stats(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     if json {
         let mut v = serde_json::to_value(&stats).map_err(|e| e.to_string())?;
         if let Some(n) = segment_sample {
-            let counts = segment_type_counts(&db, "c2c_msg_table", Some(n)).unwrap_or_default();
-            v["c2c_segment_sample"] = serde_json::to_value(counts).unwrap_or_default();
+            // 与文本模式一致：统计失败直接报错，而不是静默输出空结果
+            let counts =
+                segment_type_counts(&db, "c2c_msg_table", Some(n)).map_err(|e| e.to_string())?;
+            v["c2c_segment_sample"] = serde_json::to_value(counts).map_err(|e| e.to_string())?;
         }
         println!(
             "{}",
@@ -889,6 +975,12 @@ fn cmd_export_html(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
             "--mhtml" => mhtml = true,
             "--resolve-media" => resolve_media = true,
             "--no-media" => resolve_media = false,
+            "--" => {
+                for a in &args[i + 1..] {
+                    fill_positional(&mut [&mut selector, &mut out_path], a)?;
+                }
+                break;
+            }
             other if !other.starts_with('-') && selector.is_none() => {
                 selector = Some(other.to_string())
             }
@@ -907,21 +999,16 @@ fn cmd_export_html(opts: &GlobalOpts, args: &[String]) -> Result<(), String> {
     let page = db.latest(&session, limit).map_err(|e| e.to_string())?;
     let mut messages = page.messages;
     if resolve_media {
-        let root = opts.nt_data.clone().unwrap_or_else(|| {
-            opts.db
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("nt_data")
-        });
-        if root.is_dir() {
-            let idx = MediaIndex::build(&root);
+        if let Some(idx) = load_media_index(opts, false) {
             for m in messages.iter_mut() {
                 apply_media_index(m, &idx);
             }
         }
     }
     let path = Path::new(&out_path);
-    if mhtml || out_path.to_lowercase().ends_with(".mhtml") {
+    // 显式 --mhtml 或 .mhtml 扩展名都按 MHTML 导出；提示文案与实际格式一致
+    let mhtml = mhtml || out_path.to_lowercase().ends_with(".mhtml");
+    if mhtml {
         qq_core::export::export_mhtml_file(path, &session, &messages).map_err(|e| e.to_string())?;
     } else {
         qq_core::export::export_html_file(path, &session, &messages).map_err(|e| e.to_string())?;
@@ -969,6 +1056,11 @@ fn fmt_time(ts: i64) -> String {
         // 有些字段可能传入毫秒；简单兼容
         return "-".to_string();
     }
+    // 超出 9999-12-31 的异常值（损坏数据/毫秒误传）直接原样输出，避免算术溢出
+    const MAX_TS: i64 = 253_402_300_799 - 8 * 3600;
+    if ts > MAX_TS {
+        return format!("<无效时间 {}>", ts);
+    }
     let secs = ts + 8 * 3600;
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
@@ -977,6 +1069,7 @@ fn fmt_time(ts: i64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", y, mo, d, h, m, s)
 }
 
+/// 天数 → 公历日期；调用方须保证 `z` 在合理范围（fmt_time 已限制到 9999 年内）。
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -988,14 +1081,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     ((if m <= 2 { y + 1 } else { y }), m as u32, d as u32)
-}
-
-#[allow(dead_code)]
-fn now_unix() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 fn table_name_for_kind(kind: SessionKind) -> &'static str {
@@ -1081,7 +1166,7 @@ fn cmd_build_search_cache(opts: &GlobalOpts, args: &[String]) -> Result<(), Stri
 }
 
 fn cmd_search_cache(args: &[String]) -> Result<(), String> {
-    let mut cache_path: Option<PathBuf> = None;
+    let mut cache_path: Option<String> = None;
     let mut keyword: Option<String> = None;
     let mut filter = CacheSearchFilter::default();
     let mut limit: usize = 50;
@@ -1128,8 +1213,15 @@ fn cmd_search_cache(args: &[String]) -> Result<(), String> {
                         .map_err(|_| "--max-time 需要整数".to_string())?,
                 )
             }
+            // `--` 之后全部视为位置参数（可搜索以 - 开头的关键词）
+            "--" => {
+                for a in &args[i + 1..] {
+                    fill_positional(&mut [&mut cache_path, &mut keyword], a)?;
+                }
+                break;
+            }
             other if !other.starts_with('-') && cache_path.is_none() => {
-                cache_path = Some(PathBuf::from(other))
+                cache_path = Some(other.to_string())
             }
             other if !other.starts_with('-') && keyword.is_none() => {
                 keyword = Some(other.to_string())
@@ -1138,7 +1230,8 @@ fn cmd_search_cache(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
-    let cache_path = cache_path.ok_or_else(|| "search-cache 需要 <cache.db> 参数".to_string())?;
+    let cache_path =
+        PathBuf::from(cache_path.ok_or_else(|| "search-cache 需要 <cache.db> 参数".to_string())?);
     let keyword = keyword.ok_or_else(|| "search-cache 需要 <keyword> 参数".to_string())?;
     let cache = SearchCache::open(&cache_path).map_err(|e| e.to_string())?;
     let hits = cache
@@ -1208,5 +1301,110 @@ mod tests {
         let (opts, rest) = parse_global(&v(&["list-sessions", "--key", "abc"])).unwrap();
         assert!(opts.key.is_none());
         assert_eq!(rest, v(&["list-sessions", "--key", "abc"]));
+    }
+
+    fn sess(
+        table: &str,
+        kind: SessionKind,
+        chat_id: i64,
+        qq: i64,
+        uid: &str,
+        title: &str,
+    ) -> Session {
+        Session {
+            id: qq_core::model::SessionId {
+                table: table.into(),
+                chat_id,
+                peer_uid: uid.into(),
+                peer_qq: qq,
+            },
+            kind,
+            title: title.into(),
+            last_msg_time: 0,
+            last_msg_id: 0,
+            msg_count: 0,
+            damaged: false,
+        }
+    }
+
+    fn sample_sessions() -> Vec<Session> {
+        vec![
+            sess("c2c_msg_table", SessionKind::C2c, 10, 1001, "u_a", "Alice"),
+            sess("group_msg_table", SessionKind::Group, 10, 2001, "", "群A"),
+            sess("group_msg_table", SessionKind::Group, 10, 2002, "", "群B"),
+            sess("c2c_msg_table", SessionKind::C2c, 11, 1002, "u_b", "Bob"),
+            sess("c2c_msg_table", SessionKind::C2c, 12, 1003, "u_c", "Bob"),
+        ]
+    }
+
+    #[test]
+    fn numeric_selector_ambiguity_lists_candidates() {
+        let ss = sample_sessions();
+        // 不带 --kind：同一会话键出现在多个表
+        let err = select_session(&ss, "10", None).unwrap_err();
+        assert!(err.contains("匹配多个会话"), "{err}");
+        assert!(err.contains("Alice") && err.contains("群A"), "{err}");
+        // 带 --kind 仍多匹配：报错而不是静默取第一个
+        let err = select_session(&ss, "10", Some(SessionKind::Group)).unwrap_err();
+        assert!(err.contains("匹配多个会话"), "{err}");
+        assert!(err.contains("群A") && err.contains("群B"), "{err}");
+        // --kind 收窄到唯一
+        let s = select_session(&ss, "10", Some(SessionKind::C2c)).unwrap();
+        assert_eq!(s.title, "Alice");
+        // 按 QQ 号、UID 唯一匹配
+        assert_eq!(select_session(&ss, "1002", None).unwrap().title, "Bob");
+        assert_eq!(select_session(&ss, "u_c", None).unwrap().id.chat_id, 12);
+        // 标题多匹配
+        let err = select_session(&ss, "Bob", None).unwrap_err();
+        assert!(
+            err.contains("匹配多个会话") && err.contains("chat_id=12"),
+            "{err}"
+        );
+        assert!(select_session(&ss, "nobody", None)
+            .unwrap_err()
+            .contains("找不到会话"));
+    }
+
+    #[test]
+    fn fmt_time_does_not_overflow() {
+        assert_eq!(fmt_time(0), "-");
+        assert_eq!(fmt_time(-5), "-");
+        assert_eq!(fmt_time(i64::MIN), "-");
+        assert!(fmt_time(i64::MAX).contains("无效时间"));
+        // 毫秒误传（远超 9999 年）
+        assert!(fmt_time(1_700_000_000_000_000).contains("无效时间"));
+        assert_eq!(fmt_time(1_700_000_000), "2023-11-15 06:13:20");
+        assert_eq!(fmt_time(253_402_300_799 - 8 * 3600), "9999-12-31 23:59:59");
+    }
+
+    #[test]
+    fn double_dash_makes_rest_positional() {
+        let mut a: Option<String> = None;
+        let mut b: Option<String> = None;
+        fill_positional(&mut [&mut a, &mut b], "s").unwrap();
+        fill_positional(&mut [&mut a, &mut b], "-kw").unwrap();
+        assert_eq!(a.as_deref(), Some("s"));
+        assert_eq!(b.as_deref(), Some("-kw"));
+        assert!(fill_positional(&mut [&mut a, &mut b], "x").is_err());
+
+        // 以 - 开头的关键词在 `--` 之前仍被视为未知参数
+        let err = cmd_search_cache(&v(&["cache.db", "-kw"])).unwrap_err();
+        assert!(err.contains("未知参数"), "{err}");
+        // `--` 后可正常作为关键词（缓存路径不存在于只读目录时也会先过参数解析）
+        let err = cmd_search_cache(&v(&["--", "/nonexistent-dir/x/cache.db", "-kw", "extra"]))
+            .unwrap_err();
+        assert!(err.contains("多余的参数"), "{err}");
+    }
+
+    #[test]
+    fn global_double_dash_ends_global_flags() {
+        let (opts, rest) = parse_global(&v(&["--ignore-wal", "--", "search", "s"])).unwrap();
+        assert!(opts.ignore_wal);
+        assert_eq!(rest, v(&["search", "s"]));
+    }
+
+    #[test]
+    fn usage_mentions_no_media() {
+        assert!(usage().contains("--no-media"));
     }
 }

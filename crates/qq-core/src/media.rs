@@ -14,12 +14,49 @@ enum Priority {
     Temp = 3,
 }
 
-fn path_priority(path: &Path) -> Priority {
-    let s = path.to_string_lossy().to_lowercase();
-    if s.contains("/orient") || s.contains("\\orient") {
+/// 媒体类别：同一 md5 可能同时存在图片（如视频缩略图）与视频文件，按类别分开索引。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MediaKind {
+    Image,
+    Video,
+    Voice,
+    Other,
+}
+
+const ALL_KINDS: [MediaKind; 4] = [
+    MediaKind::Other,
+    MediaKind::Image,
+    MediaKind::Video,
+    MediaKind::Voice,
+];
+
+fn media_kind(lower_name: &str) -> MediaKind {
+    let ext = Path::new(lower_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    match ext {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic" | "tif" | "tiff" | "ico" => {
+            MediaKind::Image
+        }
+        "mp4" | "mov" | "avi" | "mkv" | "wmv" | "flv" | "webm" | "m4v" | "3gp" => MediaKind::Video,
+        "amr" | "silk" | "slk" | "mp3" | "wav" | "ogg" | "m4a" | "aac" | "opus" => MediaKind::Voice,
+        _ => MediaKind::Other,
+    }
+}
+
+/// 只对 root 之后的相对路径（小写、'/' 分隔）判断优先级，
+/// 避免 root 本身位于 %TEMP% 等含 "temp"/"thumb" 的目录时全部被降级。
+fn path_priority(root: Option<&Path>, path: &Path) -> Priority {
+    let rel = root.and_then(|r| path.strip_prefix(r).ok()).unwrap_or(path);
+    let s = format!(
+        "/{}",
+        rel.to_string_lossy().to_lowercase().replace('\\', "/")
+    );
+    if s.contains("/orient") {
         return Priority::Temp;
     }
-    if s.contains("/ori/") || s.contains("\\ori\\") || s.ends_with("/ori") || s.ends_with("\\ori") {
+    if s.contains("/ori/") || s.ends_with("/ori") {
         return Priority::Ori;
     }
     if s.contains("thumb") || s.contains("temp") {
@@ -35,8 +72,8 @@ pub struct MediaIndex {
     canonical_root: Option<PathBuf>,
     /// 小写文件名 (含扩展名) → 最佳路径
     by_name: HashMap<String, (Priority, PathBuf)>,
-    /// 小写 stem (去扩展名，及 '_' 前缀 md5) → 最佳路径
-    by_stem: HashMap<String, (Priority, PathBuf)>,
+    /// (媒体类别, 小写 stem (去扩展名，及 '_' 前缀 md5)) → 最佳路径
+    by_stem: HashMap<(MediaKind, String), (Priority, PathBuf)>,
 }
 
 impl MediaIndex {
@@ -74,18 +111,19 @@ impl MediaIndex {
     }
 
     fn insert_path(&mut self, path: PathBuf) {
-        let prio = path_priority(&path);
+        let prio = path_priority(self.root.as_deref(), &path);
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             return;
         };
         let lower_name = name.to_lowercase();
+        let kind = media_kind(&lower_name);
         insert_best(&mut self.by_name, lower_name.clone(), prio, &path);
         if let Some(stem) = Path::new(&lower_name).file_stem().and_then(|s| s.to_str()) {
-            insert_best(&mut self.by_stem, stem.to_string(), prio, &path);
+            insert_best(&mut self.by_stem, (kind, stem.to_string()), prio, &path);
             // 商城表情 md5_thu.png → 也登记 md5
             if let Some((head, _)) = stem.split_once('_') {
                 if head.len() == 32 && head.chars().all(|c| c.is_ascii_hexdigit()) {
-                    insert_best(&mut self.by_stem, head.to_string(), prio, &path);
+                    insert_best(&mut self.by_stem, (kind, head.to_string()), prio, &path);
                 }
             }
         }
@@ -147,13 +185,36 @@ impl MediaIndex {
         }
     }
 
+    /// 按 md5 查找任意类别（文件段使用），多类别命中时取优先级最高者。
     pub fn find_by_md5(&self, md5: &str) -> Option<PathBuf> {
+        self.find_by_md5_in(md5, &ALL_KINDS)
+    }
+
+    /// 按 md5 在给定类别中查找；类别按顺序尝试（首个命中即返回）。
+    fn find_by_md5_kinds(&self, md5: &str, kinds: &[MediaKind]) -> Option<PathBuf> {
+        for kind in kinds {
+            if let Some(p) = self.find_by_md5_in(md5, std::slice::from_ref(kind)) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn find_by_md5_in(&self, md5: &str, kinds: &[MediaKind]) -> Option<PathBuf> {
         let k = md5.trim().to_lowercase();
         if k.is_empty() {
             return None;
         }
-        if let Some((_, p)) = self.by_stem.get(&k) {
+        let best = kinds
+            .iter()
+            .filter_map(|kind| self.by_stem.get(&(*kind, k.clone())))
+            .min_by_key(|(prio, _)| *prio as u8);
+        if let Some((_, p)) = best {
             return Some(p.clone());
+        }
+        // 无扩展名文件（by_name 键即 md5）归为 Other
+        if !kinds.contains(&MediaKind::Other) {
+            return None;
         }
         if let Some((_, p)) = self.by_name.get(&k) {
             return Some(p.clone());
@@ -179,7 +240,7 @@ impl MediaIndex {
 
     pub fn resolve_image(&self, raw: Option<&str>, md5: &str, file_name: &str) -> Option<PathBuf> {
         raw.and_then(|r| self.resolve_raw_path(r))
-            .or_else(|| self.find_by_md5(md5))
+            .or_else(|| self.find_by_md5_kinds(md5, &[MediaKind::Image, MediaKind::Other]))
             .or_else(|| self.find_by_name(file_name))
     }
 
@@ -208,9 +269,9 @@ fn sanitize_relative(rel: &str) -> Option<PathBuf> {
     }
 }
 
-fn insert_best(
-    map: &mut HashMap<String, (Priority, PathBuf)>,
-    key: String,
+fn insert_best<K: std::hash::Hash + Eq>(
+    map: &mut HashMap<K, (Priority, PathBuf)>,
+    key: K,
     prio: Priority,
     path: &Path,
 ) {
@@ -259,7 +320,10 @@ fn apply_segment(seg: &mut Segment, idx: &MediaIndex) {
             local_path,
             ..
         } => {
-            if let Some(p) = idx.find_by_md5(md5).or_else(|| idx.find_by_name(file_name)) {
+            if let Some(p) = idx
+                .find_by_md5_kinds(md5, &[MediaKind::Voice, MediaKind::Other])
+                .or_else(|| idx.find_by_name(file_name))
+            {
                 *local_path = Some(p.to_string_lossy().to_string());
             }
         }
@@ -272,7 +336,7 @@ fn apply_segment(seg: &mut Segment, idx: &MediaIndex) {
         } => {
             if let Some(p) = idx
                 .resolve_raw_path(raw_local_path.as_deref().unwrap_or(""))
-                .or_else(|| idx.find_by_md5(md5))
+                .or_else(|| idx.find_by_md5_kinds(md5, &[MediaKind::Video, MediaKind::Other]))
                 .or_else(|| idx.find_by_name(file_name))
             {
                 *local_path = Some(p.to_string_lossy().to_string());
@@ -336,5 +400,73 @@ mod tests {
             None
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn priority_ignores_root_components() {
+        // root 自身含 temp/thumb 时不应全部降级
+        let root = Path::new("/tmp/Temp/thumbs/nt_data");
+        assert_eq!(
+            path_priority(Some(root), &root.join("Pic/2026-01/x.jpg")),
+            Priority::Other
+        );
+        assert_eq!(
+            path_priority(Some(root), &root.join("Pic/2026-01/Ori/x.jpg")),
+            Priority::Ori
+        );
+        assert_eq!(
+            path_priority(Some(root), &root.join("Pic/2026-01/Thumb/x.jpg")),
+            Priority::Thumb
+        );
+        assert_eq!(
+            path_priority(Some(root), &root.join("Pic/Orient/x.jpg")),
+            Priority::Temp
+        );
+    }
+
+    #[test]
+    fn same_md5_image_and_video_are_separated() {
+        let dir = std::env::temp_dir().join(format!("qq-media-kind-{}", std::process::id()));
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let vdir = dir.join("Video/2026-01/Ori");
+        let tdir = dir.join("Video/2026-01/Thumb");
+        let _ = std::fs::create_dir_all(&vdir);
+        let _ = std::fs::create_dir_all(&tdir);
+        let video = vdir.join(format!("{}.mp4", md5));
+        // 缩略图放在 Ori 下以确保优先级不低于视频，验证按类别而非优先级区分
+        let thumb = vdir.join(format!("{}.jpg", md5));
+        let _ = std::fs::write(&video, b"v");
+        let _ = std::fs::write(&thumb, b"t");
+        let idx = MediaIndex::build(&dir);
+
+        let mut v = Segment::Video {
+            md5: md5.into(),
+            file_name: String::new(),
+            local_path: None,
+            raw_local_path: None,
+            size: 0,
+            width: 0,
+            height: 0,
+            duration: None,
+        };
+        apply_segment(&mut v, &idx);
+        let Segment::Video { local_path, .. } = &v else {
+            unreachable!()
+        };
+        assert_eq!(
+            local_path.as_deref(),
+            Some(video.to_string_lossy().as_ref())
+        );
+
+        assert_eq!(
+            idx.resolve_image(None, md5, ""),
+            Some(thumb.clone()),
+            "图片段不应解析到视频"
+        );
+        // 仅有视频时图片段不应解析到 mp4
+        let _ = std::fs::remove_file(&thumb);
+        let idx = MediaIndex::build(&dir);
+        assert_eq!(idx.resolve_image(None, md5, ""), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

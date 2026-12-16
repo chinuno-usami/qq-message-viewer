@@ -1,7 +1,8 @@
 //! 可选导出：独立 HTML / MHTML（图片内嵌）。不联网，只读取本地已解析的媒体路径。
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::io::{BufWriter, Read, Write as IoWrite};
+use std::path::{Path, PathBuf};
 
 use crate::error::{CoreError, CoreResult};
 use crate::model::{Message, Segment, Session};
@@ -9,7 +10,7 @@ use crate::model::{Message, Segment, Session};
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -49,7 +50,21 @@ pub fn html_escape(s: &str) -> String {
 struct Resource {
     cid: String,
     mime: String,
-    bytes: Vec<u8>,
+    /// 资源文件路径（写出时才读取并编码）
+    path: PathBuf,
+}
+
+/// 图片显示尺寸：宽度上限 320，高度按同比例缩放，避免变形。
+fn scaled_size(width: i64, height: i64) -> Option<(i64, i64)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    if width <= 320 {
+        return Some((width, height));
+    }
+    // i128 防止极端尺寸相乘溢出
+    let h = ((height as i128 * 320 + width as i128 / 2) / width as i128).max(1) as i64;
+    Some((320, h))
 }
 
 enum MediaMode<'a> {
@@ -125,25 +140,22 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
                                     "<div class=\"media\"><img src=\"{}\" alt=\"{}\"{}></div>",
                                     html_escape(&file_uri(path)),
                                     html_escape(name),
-                                    if *width > 0 && *height > 0 {
-                                        format!(" width=\"{}\" height=\"{}\" style=\"max-width:320px;height:auto\"", width.min(&320), height)
-                                    } else {
-                                        " style=\"max-width:320px\"".into()
+                                    match scaled_size(*width, *height) {
+                                        Some((w, h)) => format!(" width=\"{}\" height=\"{}\" style=\"max-width:320px;height:auto\"", w, h),
+                                        None => " style=\"max-width:320px\"".into(),
                                     }
                                 );
                             }
                             MediaMode::Mhtml(resources) => {
                                 // 以文件内容的 magic 字节确定 MIME，不信任消息里的扩展名，
                                 // 避免把非图片文件内嵌进导出。
-                                let loaded = std::fs::read(path)
-                                    .ok()
-                                    .and_then(|b| sniff_image_mime(&b).map(|m| (m, b)));
-                                if let Some((sniffed, bytes)) = loaded {
+                                // 这里只读文件头嗅探；内容在写出阶段逐个流式编码，避免同时驻留内存。
+                                if let Some(sniffed) = sniff_file_mime(Path::new(path)) {
                                     let cid = format!("img{}", resources.len());
                                     resources.push(Resource {
                                         cid: cid.clone(),
                                         mime: sniffed.to_string(),
-                                        bytes,
+                                        path: PathBuf::from(path),
                                     });
                                     let _ = write!(out, "<div class=\"media\"><img src=\"cid:{}\" alt=\"{}\" style=\"max-width:320px;height:auto\"></div>", cid, html_escape(name));
                                 } else {
@@ -387,8 +399,8 @@ fn render_document(session: &Session, messages: &[Message], mode: &mut MediaMode
     let mut out = String::new();
     let _ = write!(out, "<!DOCTYPE html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head><body>\n",
         html_escape(&session.title), CSS);
-    let _ = write!(out, "<header><h1>{}</h1><div class=\"meta\">{} · {} 条消息 · chat_id={} · 只读导出</div></header>\n<main>\n",
-        html_escape(&session.title), format!("{:?}", session.kind), messages.len(), session.id.chat_id);
+    let _ = write!(out, "<header><h1>{}</h1><div class=\"meta\">{:?} · {} 条消息 · chat_id={} · 只读导出</div></header>\n<main>\n",
+        html_escape(&session.title), session.kind, messages.len(), session.id.chat_id);
     for m in messages {
         render_message(mode, m, &mut out);
     }
@@ -408,6 +420,8 @@ pub fn export_html_file(path: &Path, session: &Session, messages: &[Message]) ->
 }
 
 /// 导出 MHTML（multipart/related），把已定位到的图片以 base64 内嵌。
+///
+/// 流式写出：资源逐个打开、分块 base64 编码后立即写入文件，峰值内存只含 HTML 正文和一个分块。
 pub fn export_mhtml_file(path: &Path, session: &Session, messages: &[Message]) -> CoreResult<()> {
     let mut resources: Vec<Resource> = Vec::new();
     let html = {
@@ -415,33 +429,80 @@ pub fn export_mhtml_file(path: &Path, session: &Session, messages: &[Message]) -
         render_document(session, messages, &mut mode)
     };
     let boundary = unique_boundary(&html, &resources);
-    let mut out = String::new();
-    out.push_str("MIME-Version: 1.0\r\n");
-    let _ = write!(
+    let file = std::fs::File::create(path).map_err(CoreError::Io)?;
+    let mut out = BufWriter::new(file);
+    write_mhtml(&mut out, &boundary, &html, &resources).map_err(CoreError::Io)?;
+    out.flush().map_err(CoreError::Io)
+}
+
+fn write_mhtml<W: IoWrite>(
+    out: &mut W,
+    boundary: &str,
+    html: &str,
+    resources: &[Resource],
+) -> std::io::Result<()> {
+    out.write_all(b"MIME-Version: 1.0\r\n")?;
+    write!(
         out,
         "Content-Type: multipart/related; boundary=\"{}\"; type=\"text/html\"\r\n\r\n",
         boundary
-    );
+    )?;
     // HTML 正文用 base64：消息内容里的换行/伪造 boundary 无法突破 MIME 结构，
     // 同时满足 RFC 5322 行长限制。
-    let _ = write!(out, "--{}\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\nContent-Location: https://qq-viewer.local/index.html\r\n\r\n", boundary);
-    push_base64_lines(&mut out, html.as_bytes());
-    out.push_str("\r\n");
-    for r in &resources {
-        let _ = write!(out, "--{}\r\nContent-Type: {}\r\nContent-Transfer-Encoding: base64\r\nContent-Location: cid:{}\r\n\r\n", boundary, r.mime, r.cid);
-        push_base64_lines(&mut out, &r.bytes);
-        out.push_str("\r\n");
+    write!(out, "--{}\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\nContent-Location: https://qq-viewer.local/index.html\r\n\r\n", boundary)?;
+    write_base64_lines(out, &mut html.as_bytes())?;
+    out.write_all(b"\r\n")?;
+    for r in resources {
+        // 渲染后文件被删除/不可读：跳过该资源，不输出半截部件
+        let Ok(mut f) = std::fs::File::open(&r.path) else {
+            continue;
+        };
+        // RFC 2392：Content-ID 与 HTML 中的 cid:x 引用对应
+        write!(out, "--{}\r\nContent-Type: {}\r\nContent-Transfer-Encoding: base64\r\nContent-ID: <{}>\r\n\r\n", boundary, r.mime, r.cid)?;
+        write_base64_lines(out, &mut f)?;
+        out.write_all(b"\r\n")?;
     }
-    let _ = write!(out, "--{}--\r\n", boundary);
-    std::fs::write(path, out.as_bytes()).map_err(CoreError::Io)
+    write!(out, "--{}--\r\n", boundary)
 }
 
-fn push_base64_lines(out: &mut String, data: &[u8]) {
-    let encoded = base64_encode(data);
-    for chunk in encoded.as_bytes().chunks(76) {
-        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
-        out.push_str("\r\n");
+/// 分块读取并以每行 76 字符（57 字节）写出 base64。
+fn write_base64_lines<R: Read, W: IoWrite>(out: &mut W, src: &mut R) -> std::io::Result<()> {
+    const LINE: usize = 57;
+    let mut buf = vec![0u8; LINE * 1024];
+    loop {
+        // 填满缓冲区（或到 EOF），保证只有最后一块可能不是 57 的倍数
+        let mut filled = 0;
+        while filled < buf.len() {
+            match src.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for line in buf[..filled].chunks(LINE) {
+            out.write_all(base64_encode(line).as_bytes())?;
+            out.write_all(b"\r\n")?;
+        }
+        if filled < buf.len() {
+            return Ok(());
+        }
     }
+}
+
+/// 读取文件头并嗅探图片 MIME。
+fn sniff_file_mime(path: &Path) -> Option<&'static str> {
+    let mut head = [0u8; 16];
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut n = 0;
+    while n < head.len() {
+        match f.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => return None,
+        }
+    }
+    sniff_image_mime(&head[..n])
 }
 
 /// 生成本次导出唯一的 MIME boundary（不出现在任何正文中）。
@@ -482,11 +543,20 @@ fn sniff_image_mime(b: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// 9999-12-31 23:59:59（UTC+8 本地秒数），超出则不格式化
+const MAX_FMT_SECS: i64 = 253_402_300_799;
+
 fn fmt_time(ts: i64) -> String {
     if ts <= 0 {
         return "-".into();
     }
-    let secs = ts + 8 * 3600;
+    // 极端时间戳（损坏数据）加时区偏移可能溢出；年份超出 4 位也视为无效
+    let Some(secs) = ts.checked_add(8 * 3600) else {
+        return "-".into();
+    };
+    if secs > MAX_FMT_SECS {
+        return "-".into();
+    }
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
@@ -632,6 +702,49 @@ mod tests {
         // 非图片内容不嵌入，真实 PNG 嵌入且 MIME 来自 magic
         assert!(!out.contains(&base64_encode(b"not an image: secret")));
         assert_eq!(out.matches("Content-Type: image/png").count(), 1);
+        // 标准 Content-ID 头与 HTML 中 cid: 引用一致
+        assert!(out.contains("Content-ID: <img0>\r\n"));
+        assert!(!out.contains("Content-Location: cid:"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fmt_time_boundaries_do_not_panic() {
+        assert_eq!(fmt_time(0), "-");
+        assert_eq!(fmt_time(-1), "-");
+        assert_eq!(fmt_time(i64::MIN), "-");
+        assert_eq!(fmt_time(i64::MAX), "-");
+        assert_eq!(fmt_time(i64::MAX - 8 * 3600), "-");
+        assert_eq!(fmt_time(1), "1970-01-01 08:00:01");
+        assert_eq!(fmt_time(1700000000), "2023-11-15 06:13:20");
+        // 本地时间 9999-12-31 23:59:59 为最大可格式化值
+        assert_eq!(fmt_time(MAX_FMT_SECS - 8 * 3600), "9999-12-31 23:59:59");
+        assert_eq!(fmt_time(MAX_FMT_SECS - 8 * 3600 + 1), "-");
+    }
+
+    #[test]
+    fn image_size_scales_proportionally() {
+        assert_eq!(scaled_size(0, 100), None);
+        assert_eq!(scaled_size(100, -1), None);
+        assert_eq!(scaled_size(200, 100), Some((200, 100)));
+        assert_eq!(scaled_size(640, 480), Some((320, 240)));
+        assert_eq!(scaled_size(10000, 1), Some((320, 1)));
+        assert_eq!(scaled_size(i64::MAX, i64::MAX), Some((320, 320)));
+    }
+
+    #[test]
+    fn base64_stream_matches_oneshot() {
+        // 跨分块边界（57*1024）的数据应与一次性编码再按 76 切行的结果一致
+        let data: Vec<u8> = (0..(57 * 1024 * 2 + 100))
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let mut out = Vec::new();
+        write_base64_lines(&mut out, &mut data.as_slice()).unwrap();
+        let mut expect = String::new();
+        for c in base64_encode(&data).as_bytes().chunks(76) {
+            expect.push_str(std::str::from_utf8(c).unwrap());
+            expect.push_str("\r\n");
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), expect);
     }
 }

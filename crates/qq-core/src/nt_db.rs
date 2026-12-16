@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection};
@@ -116,7 +116,11 @@ pub struct NtDatabase {
     has_group: bool,
     has_dataline: bool,
     recent: RecentIndex,
+    /// 容错分页时从 VFS 旁路取出的错误说明（最多保留 DAMAGE_NOTES_MAX 条）
+    damage_notes: Mutex<Vec<String>>,
 }
+
+const DAMAGE_NOTES_MAX: usize = 64;
 
 fn table_exists(conn: &Connection, table: &str) -> bool {
     conn.query_row(
@@ -281,11 +285,29 @@ impl NtDatabase {
             has_group,
             has_dataline,
             recent,
+            damage_notes: Mutex::new(Vec::new()),
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    /// 取出（并清空）容错读取期间记录的坏页/读取错误说明。
+    pub fn take_damage_notes(&self) -> Vec<String> {
+        self.damage_notes
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+    /// 把 VFS 最近错误写入 damage_notes，并清空 VFS 状态，避免残留误导后续错误映射。
+    fn record_vfs_damage(&self) {
+        if let Some((e, n)) = self.conn.take_vfs_error() {
+            if let Ok(mut g) = self.damage_notes.lock() {
+                if g.len() < DAMAGE_NOTES_MAX {
+                    g.push(format!("{}（本次容错读取共 {} 次 VFS 错误）", e, n));
+                }
+            }
+        }
     }
     pub fn has_c2c(&self) -> bool {
         self.has_c2c
@@ -454,51 +476,44 @@ impl NtDatabase {
         }
         if self.has_dataline {
             let sql = "SELECT [40027],[40021],max([40030]),count(*),max([40050]),max([40001]) FROM dataline_msg_table GROUP BY [40027],[40021]";
-            match conn.prepare(sql) {
-                Ok(mut stmt) => {
-                    let rows = stmt.query_map([], |r| {
-                        Ok((
-                            val_i64(row_val(r, 0)),
-                            val_str(row_val(r, 1)),
-                            val_i64(row_val(r, 2)),
-                            val_i64(row_val(r, 3)),
-                            val_i64(row_val(r, 4)),
-                            val_i64(row_val(r, 5)),
-                        ))
-                    });
-                    match rows {
-                        Ok(rows) => {
-                            for row in rows {
-                                let Ok((chat_id, peer_uid, peer_qq, count, last_time, last_id)) =
-                                    row
-                                else {
-                                    continue;
-                                };
-                                let title = if !peer_uid.is_empty() {
-                                    peer_uid.clone()
-                                } else {
-                                    "数据线".into()
-                                };
-                                sessions.push(Session {
-                                    id: SessionId {
-                                        table: "dataline_msg_table".into(),
-                                        chat_id,
-                                        peer_uid,
-                                        peer_qq,
-                                    },
-                                    kind: SessionKind::Dataline,
-                                    title,
-                                    last_msg_time: last_time,
-                                    last_msg_id: last_id,
-                                    msg_count: count,
-                                    damaged: false,
-                                });
-                            }
-                        }
-                        Err(_) => {}
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        val_i64(row_val(r, 0)),
+                        val_str(row_val(r, 1)),
+                        val_i64(row_val(r, 2)),
+                        val_i64(row_val(r, 3)),
+                        val_i64(row_val(r, 4)),
+                        val_i64(row_val(r, 5)),
+                    ))
+                });
+                if let Ok(rows) = rows {
+                    for row in rows {
+                        let Ok((chat_id, peer_uid, peer_qq, count, last_time, last_id)) = row
+                        else {
+                            continue;
+                        };
+                        let title = if !peer_uid.is_empty() {
+                            peer_uid.clone()
+                        } else {
+                            "数据线".into()
+                        };
+                        sessions.push(Session {
+                            id: SessionId {
+                                table: "dataline_msg_table".into(),
+                                chat_id,
+                                peer_uid,
+                                peer_qq,
+                            },
+                            kind: SessionKind::Dataline,
+                            title,
+                            last_msg_time: last_time,
+                            last_msg_id: last_id,
+                            msg_count: count,
+                            damaged: false,
+                        });
                     }
                 }
-                Err(_) => {}
             }
         }
         sessions.sort_by(|a, b| {
@@ -837,7 +852,7 @@ impl NtDatabase {
         let mut current = anchor;
         let mut collected: Vec<Vec<Message>> = Vec::new();
         let mut remaining = limit;
-        let mut batch = remaining.min(64).max(1);
+        let mut batch = remaining.clamp(1, 64);
         let mut damaged = false;
         let mut skipped = 0usize;
         let mut has_more = false;
@@ -881,7 +896,7 @@ impl NtDatabase {
                     } else {
                         PageAnchor::After(next_cursor)
                     };
-                    batch = remaining.min(64).max(1);
+                    batch = remaining.clamp(1, 64);
                 }
                 Err(e) if e.is_corrupt() => {
                     damaged = true;
@@ -898,16 +913,29 @@ impl NtDatabase {
                             } else {
                                 PageAnchor::After(bad)
                             };
-                            batch = remaining.min(64).max(1);
+                            batch = remaining.clamp(1, 64);
                         }
-                        _ => {
+                        Ok(None) => {
+                            // 索引中已无更多候选行：确实到头
+                            has_more = false;
+                            break;
+                        }
+                        Err(_) => {
+                            // 连索引都读不出：无法确认是否到头，保守视为仍有更多（可重试）
+                            has_more = true;
+                            damaged = true;
                             break;
                         }
                     }
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.record_vfs_damage();
+                    return Err(e);
+                }
             }
         }
+        // 容错读取结束：take 一次 VFS 错误写入说明
+        self.record_vfs_damage();
         let mut messages: Vec<Message> = if older {
             collected.into_iter().rev().flatten().collect()
         } else {
@@ -1157,7 +1185,12 @@ impl NtDatabase {
         let mut anchor = PageAnchor::Latest;
         let page_size = 256usize;
         loop {
-            let page = self.fetch_page(session, anchor.clone(), page_size)?;
+            let page = match self.fetch_page(session, anchor.clone(), page_size) {
+                Ok(p) => p,
+                // 已有命中：返回部分结果，避免中途错误丢弃已找到的消息
+                Err(_) if !hits.is_empty() => break,
+                Err(e) => return Err(e),
+            };
             if page.messages.is_empty() {
                 break;
             }
@@ -1267,12 +1300,10 @@ impl NtDatabase {
                     }
                     if !sess.damaged {
                         let q = "SELECT [40050] FROM group_msg_table WHERE [40027]=?1 ORDER BY [40003] ASC LIMIT 1";
-                        if let Ok(t) =
+                        if let Ok(Some(t)) =
                             conn.query_row(q, [sess.id.chat_id], |r| r.get::<_, Option<i64>>(0))
                         {
-                            if let Some(t) = t {
-                                group_min_time = Some(group_min_time.map_or(t, |v| v.min(t)));
-                            }
+                            group_min_time = Some(group_min_time.map_or(t, |v| v.min(t)));
                         }
                     }
                 }
@@ -1376,7 +1407,7 @@ fn group_cursor_by_bucket(
                 Ok(k) => k,
                 Err(_) => return Err(()),
             };
-            if best.map_or(true, |b| key > b) {
+            if best.is_none_or(|b| key > b) {
                 best = Some(key);
             }
         }
@@ -1451,7 +1482,9 @@ pub fn segment_type_counts(
                     if let Ok(sub) = crate::wire::parse_fields(&f.bytes) {
                         if let Some(v) = sub.iter().find(|x| x.number == 45002 && x.wire_type == 0)
                         {
-                            *counts.entry(v.varint_value as i32).or_default() += 1;
+                            // 超出 i32 范围的类型值归为未知（-1），避免截断后误计入其它类型
+                            let ty = i32::try_from(v.varint_value).unwrap_or(-1);
+                            *counts.entry(ty).or_default() += 1;
                         }
                     }
                 }

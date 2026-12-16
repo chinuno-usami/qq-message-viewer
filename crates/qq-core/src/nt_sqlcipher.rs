@@ -6,7 +6,7 @@
 //! 已由样本验证的 SQLCipher 4 参数见 docs/schema-notes.md §1：
 //! - 页大小 4096，reserve 48（IV16 + HMAC-SHA1 20 + padding12）
 //! - 密钥派生：enc_key = PBKDF2-HMAC-SHA512(pass, salt, 4000, 32)
-//!            hmac_key = PBKDF2-HMAC-SHA512(enc_key, salt ^ 0x3a, 2, 32)
+//!   hmac_key = PBKDF2-HMAC-SHA512(enc_key, salt ^ 0x3a, 2, 32)
 //! - 第 1 页 raw = salt(16, 明文) || ct(4032) || IV(16) || HMAC(20) || pad(12)
 //! - 第 N 页 raw = ct(4048) || IV(16) || HMAC(20) || pad(12)
 //! - HMAC 输入 = ct || IV || pgno_le32
@@ -24,6 +24,7 @@ use sha1::{Digest, Sha1};
 use crate::error::{CoreError, CoreResult};
 use crate::key_provider::{derive_enc_key, pbkdf2_hmac_sha512, Passphrase};
 use crate::vfs_offset::{OffsetVfs, VfsState};
+use zeroize::Zeroize;
 
 pub const NT_HEADER_LEN: u64 = 1024;
 pub const CIPHER_PAGE_SIZE: usize = 4096;
@@ -38,6 +39,12 @@ pub struct PageDecryptor {
     cipher: Aes256,
 }
 
+impl Drop for PageDecryptor {
+    fn drop(&mut self) {
+        self.hmac_key.zeroize();
+    }
+}
+
 impl PageDecryptor {
     pub fn new(passphrase: &[u8], salt: [u8; 16]) -> Self {
         let enc_key = derive_enc_key(passphrase, &salt);
@@ -45,10 +52,14 @@ impl PageDecryptor {
         for b in salt_hmac.iter_mut() {
             *b ^= 0x3a;
         }
-        let hk = pbkdf2_hmac_sha512(&enc_key, &salt_hmac, 2, 32);
+        let mut hk = pbkdf2_hmac_sha512(&enc_key, &salt_hmac, 2, 32);
         let mut hmac_key = [0u8; 32];
         hmac_key.copy_from_slice(&hk[..32]);
+        let mut enc_key = enc_key;
         let cipher = Aes256::new_from_slice(&enc_key).expect("AES-256 key is 32 bytes");
+        // 派生中间值用后清零（AES 轮密钥由 aes 的 zeroize 特性在 drop 时清除）
+        enc_key.zeroize();
+        hk.zeroize();
         Self {
             salt,
             hmac_key,
@@ -101,7 +112,7 @@ impl PageDecryptor {
         };
         let mut prev = [0u8; 16];
         prev.copy_from_slice(iv);
-        for (ci, chunk) in ct.chunks_exact(16).enumerate() {
+        for (ci, chunk) in ct.as_chunks::<16>().0.iter().enumerate() {
             let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(chunk);
             self.cipher.decrypt_block(&mut block);
             let base = out_start + ci * 16;
@@ -140,6 +151,10 @@ fn hmac_sha1(key: &[u8], ct: &[u8], iv: &[u8], pgno: u32) -> [u8; HMAC_LEN] {
     let r = outer.finalize();
     let mut out = [0u8; HMAC_LEN];
     out.copy_from_slice(&r);
+    // 含 HMAC 密钥的填充块用后清零
+    k.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
     out
 }
 
@@ -190,7 +205,7 @@ pub fn validate_nt_file(path: &Path) -> CoreResult<u64> {
         )));
     }
     let body = len - NT_HEADER_LEN;
-    if body % CIPHER_PAGE_SIZE as u64 != 0 {
+    if !body.is_multiple_of(CIPHER_PAGE_SIZE as u64) {
         return Err(CoreError::NotNtDatabase(format!(
             "{} 解密体长度 {} 不是 4096 的整数倍",
             path.display(),
@@ -235,8 +250,10 @@ impl EncryptedConnection {
                 return Err(CoreError::classify_sqlite(e));
             }
         };
-        // 打开后强制只读/内存临时表
-        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;");
+        // 打开后强制只读/内存临时表。必须检查返回值：temp_store 未生效时
+        // 排序/临时表可能落盘（VFS 虽会把临时文件委托给默认 VFS，但仍以内存为准）。
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")
+            .map_err(CoreError::classify_sqlite)?;
         Ok(Self {
             conn: Some(conn),
             vfs,
@@ -272,9 +289,7 @@ fn map_vfs_error(err: crate::vfs_offset::VfsError) -> CoreError {
                 CoreError::DatabaseCorrupt(format!("第 {} 页 HMAC 校验失败（坏页）", pgno))
             }
         }
-        crate::vfs_offset::VfsError::Io(m) => {
-            CoreError::Io(std::io::Error::new(std::io::ErrorKind::Other, m))
-        }
+        crate::vfs_offset::VfsError::Io(m) => CoreError::Io(std::io::Error::other(m)),
         crate::vfs_offset::VfsError::BadFile(m) => CoreError::NotNtDatabase(m),
     }
 }
@@ -308,7 +323,8 @@ pub fn open_database_connection(
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI;
         let conn = Connection::open_with_flags(&uri, flags).map_err(CoreError::classify_sqlite)?;
-        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;");
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")
+            .map_err(CoreError::classify_sqlite)?;
         return Ok(Box::new(PlainConnection { conn: Some(conn) }));
     }
     // 若是加密库但没提供 key
@@ -341,6 +357,10 @@ fn encode_uri_path(path: &Path) -> String {
 /// 只读连接抽象，便于明文/加密统一访问。
 pub trait ReadOnlyConn: Send {
     fn conn(&self) -> &Connection;
+    /// 取出（并清空）VFS 旁路记录的最近错误及累计次数；明文库无 VFS，恒为 None。
+    fn take_vfs_error(&self) -> Option<(crate::vfs_offset::VfsError, u64)> {
+        None
+    }
 }
 
 struct PlainConnection {
@@ -356,6 +376,9 @@ impl ReadOnlyConn for PlainConnection {
 impl ReadOnlyConn for EncryptedConnection {
     fn conn(&self) -> &Connection {
         EncryptedConnection::connection(self)
+    }
+    fn take_vfs_error(&self) -> Option<(crate::vfs_offset::VfsError, u64)> {
+        self.state.take_with_count()
     }
 }
 

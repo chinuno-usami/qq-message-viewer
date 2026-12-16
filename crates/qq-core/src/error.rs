@@ -42,7 +42,7 @@ impl fmt::Display for CoreError {
             CoreError::HotWal { path, wal } => write!(f, "检测到未合并的 WAL 文件 {}（数据库 {}）。为避免丢失最新消息，请先关闭 QQ 让其完成 checkpoint；如仅需读取主库旧快照，可在界面确认忽略 WAL 或使用 CLI --ignore-wal（会缺少 WAL 中尚未合并的最新消息）", wal, path),
             CoreError::InvalidWire(m) => write!(f, "Protobuf wire 解析失败: {}", m),
             CoreError::InvalidKey(m) => write!(f, "密钥无效: {}", m),
-            CoreError::KeyStore(m) => write!(f, "密钥保存失败: {}", m),
+            CoreError::KeyStore(m) => write!(f, "密钥存储操作失败: {}", m),
             CoreError::MemoryScan(m) => write!(f, "进程内存密钥提取失败: {}", m),
         }
     }
@@ -60,25 +60,28 @@ impl From<rusqlite::Error> for CoreError {
 }
 
 impl CoreError {
+    /// 基于 SQLite 错误码分类（不再按错误文本猜测）。
+    ///
+    /// 约定：自研 VFS（vfs_offset.rs）在页 HMAC 校验失败时返回
+    /// `SQLITE_IOERR_READ`（扩展码），因此 IOERR_READ / IOERR_SHORT_READ
+    /// 归为页损坏，供 nt_db 容错分页降级；其它 IOERR（如 FSTAT/ACCESS）
+    /// 保持为普通 SQLite 错误，不再一律视为损坏。
     pub fn classify_sqlite(e: rusqlite::Error) -> Self {
-        let msg = e.to_string();
-        let low = msg.to_lowercase();
-        if low.contains("malformed")
-            || low.contains("disk image")
-            || low.contains("database disk")
-            || low.contains("disk i/o error")
-            || low.contains("corrupt")
-            || low.contains("short read")
-        {
-            CoreError::DatabaseCorrupt(msg)
-        } else if low.contains("not a database")
-            || low.contains("incorrect")
-            || low.contains("hmac")
-            || low.contains("file is encrypted")
-        {
-            CoreError::WrongKey(msg)
-        } else {
-            CoreError::Sqlite(e)
+        use rusqlite::ffi;
+        use rusqlite::ErrorCode;
+        let (code, ext) = match &e {
+            rusqlite::Error::SqliteFailure(fe, _) => (fe.code, fe.extended_code),
+            _ => return CoreError::Sqlite(e),
+        };
+        match code {
+            ErrorCode::DatabaseCorrupt => CoreError::DatabaseCorrupt(e.to_string()),
+            ErrorCode::NotADatabase => CoreError::WrongKey(e.to_string()),
+            ErrorCode::SystemIoFailure
+                if ext == ffi::SQLITE_IOERR_READ || ext == ffi::SQLITE_IOERR_SHORT_READ =>
+            {
+                CoreError::DatabaseCorrupt(e.to_string())
+            }
+            _ => CoreError::Sqlite(e),
         }
     }
     pub fn is_corrupt(&self) -> bool {
@@ -90,3 +93,29 @@ impl CoreError {
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::ffi;
+
+    fn fail(ext: i32) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(ffi::Error::new(ext), None)
+    }
+
+    #[test]
+    fn classify_by_error_code() {
+        assert!(CoreError::classify_sqlite(fail(ffi::SQLITE_CORRUPT)).is_corrupt());
+        assert!(CoreError::classify_sqlite(fail(ffi::SQLITE_NOTADB)).is_wrong_key());
+        // VFS HMAC 失败返回 IOERR_READ：必须归为损坏以便容错分页
+        assert!(CoreError::classify_sqlite(fail(ffi::SQLITE_IOERR_READ)).is_corrupt());
+        assert!(CoreError::classify_sqlite(fail(ffi::SQLITE_IOERR_SHORT_READ)).is_corrupt());
+        // 其它 IO 错误不再一律视为损坏
+        let e = CoreError::classify_sqlite(fail(ffi::SQLITE_IOERR_FSTAT));
+        assert!(matches!(e, CoreError::Sqlite(_)));
+        let e = CoreError::classify_sqlite(fail(ffi::SQLITE_IOERR));
+        assert!(matches!(e, CoreError::Sqlite(_)));
+        let e = CoreError::classify_sqlite(fail(ffi::SQLITE_CONSTRAINT));
+        assert!(matches!(e, CoreError::Sqlite(_)));
+    }
+}

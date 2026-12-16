@@ -1,24 +1,26 @@
 /target
+/dist/
+
+# 密钥与凭据（不提交）
 .ntqq_key
+*.key
+.env
+
+# 本地样本数据与运行环境（不提交）：任意位置的数据库/缓存及其附属文件
+*.db
 *.db-wal
 *.db-shm
 *.db-journal
-nt_msg_plain.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 viewer-cache.sqlite
 .qq-viewer-cache/
-*.db-wal
-*.db-shm
-
-# 本地样本数据与运行环境（不提交）
-/nt_msg.db
-/Msg3.0.db
-/files_in_chat.db
-/group_info.db
-/profile_info.db
-/rich_media.db
 /nt_data/
 /native/
 /.cargo/
 
-# 便携打包输出
-/dist/
+# 导出的聊天记录（含完整聊天内容）
+*.mhtml
+/exports/

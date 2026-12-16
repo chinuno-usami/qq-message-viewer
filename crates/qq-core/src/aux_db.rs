@@ -97,6 +97,40 @@ fn i64_val(row: &rusqlite::Row<'_>, idx: usize) -> i64 {
 }
 
 impl AuxData {
+    /// 收集行结果：失败行不再静默丢弃，而是统计后以一条汇总写入 warnings。
+    fn collect_rows<T>(
+        &mut self,
+        what: &str,
+        rows: impl Iterator<Item = rusqlite::Result<T>>,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        let mut failed = 0usize;
+        let mut first_err: Option<String> = None;
+        for r in rows {
+            match r {
+                Ok(v) => out.push(v),
+                Err(e) => {
+                    failed += 1;
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        if failed > 0 {
+            self.warnings.push(format!(
+                "{}: {} 行读取失败（首个错误: {}）",
+                what,
+                failed,
+                first_err.unwrap_or_default()
+            ));
+        }
+        out
+    }
+
+    fn query_warn(&mut self, what: &str, e: rusqlite::Error) {
+        self.warnings.push(format!("{}: 查询失败: {}", what, e));
+    }
     /// 从主库同目录加载可选的 profile_info.db / group_info.db；失败仅记录警告。
     pub fn load_dir(dir: &Path, key: Option<&Passphrase>) -> Self {
         let mut data = AuxData::default();
@@ -127,20 +161,28 @@ impl AuxData {
                 continue;
             }
             let q = format!("SELECT [1000],[1002],[20002],[20009] FROM {table}");
-            let Ok(mut stmt) = conn.prepare(&q) else {
-                continue;
+            let mut stmt = match conn.prepare(&q) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.query_warn(table, e);
+                    continue;
+                }
             };
-            let Ok(rows) = stmt.query_map([], |r| {
+            let rows = match stmt.query_map([], |r| {
                 Ok(ProfileInfo {
                     uid: str_val(r, 0),
                     uin: i64_val(r, 1),
                     nickname: str_val(r, 2),
                     remark: str_val(r, 3),
                 })
-            }) else {
-                continue;
+            }) {
+                Ok(rows) => self.collect_rows(table, rows),
+                Err(e) => {
+                    self.query_warn(table, e);
+                    continue;
+                }
             };
-            for p in rows.flatten() {
+            for p in rows {
                 if p.uid.is_empty() {
                     continue;
                 }
@@ -167,9 +209,14 @@ impl AuxData {
         }
         if table_exists(conn, "buddy_list") {
             let q = "SELECT [1000],[1002] FROM buddy_list";
-            if let Ok(mut stmt) = conn.prepare(q) {
-                if let Ok(rows) = stmt.query_map([], |r| Ok((str_val(r, 0), i64_val(r, 1)))) {
-                    for (uid, uin) in rows.flatten() {
+            let rows = conn.prepare(q).and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((str_val(r, 0), i64_val(r, 1))))
+                    .map(|rows| rows.collect::<Vec<_>>())
+            });
+            match rows {
+                Err(e) => self.query_warn("buddy_list", e),
+                Ok(rows) => {
+                    for (uid, uin) in self.collect_rows("buddy_list", rows.into_iter()) {
                         if uid.is_empty() || uin == 0 {
                             continue;
                         }
@@ -196,19 +243,27 @@ impl AuxData {
                 "NULL"
             };
             let q = format!("SELECT [60001],[60007],{remark_col} FROM {table}");
-            let Ok(mut stmt) = conn.prepare(&q) else {
-                continue;
+            let mut stmt = match conn.prepare(&q) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.query_warn(table, e);
+                    continue;
+                }
             };
-            let Ok(rows) = stmt.query_map([], |r| {
+            let rows = match stmt.query_map([], |r| {
                 Ok(GroupInfo {
                     group_id: i64_val(r, 0),
                     name: str_val(r, 1),
                     remark: str_val(r, 2),
                 })
-            }) else {
-                continue;
+            }) {
+                Ok(rows) => self.collect_rows(table, rows),
+                Err(e) => {
+                    self.query_warn(table, e);
+                    continue;
+                }
             };
-            for g in rows.flatten() {
+            for g in rows {
                 if g.group_id == 0 {
                     continue;
                 }
@@ -223,11 +278,18 @@ impl AuxData {
         }
         if table_exists(conn, "group_member3") {
             let q = "SELECT [60001],[1000],[64003],[20002] FROM group_member3";
-            if let Ok(mut stmt) = conn.prepare(q) {
-                if let Ok(rows) = stmt.query_map([], |r| {
+            let rows = conn.prepare(q).and_then(|mut stmt| {
+                stmt.query_map([], |r| {
                     Ok((i64_val(r, 0), str_val(r, 1), str_val(r, 2), str_val(r, 3)))
-                }) {
-                    for (gid, uid, card, nick) in rows.flatten() {
+                })
+                .map(|rows| rows.collect::<Vec<_>>())
+            });
+            match rows {
+                Err(e) => self.query_warn("group_member3", e),
+                Ok(rows) => {
+                    for (gid, uid, card, nick) in
+                        self.collect_rows("group_member3", rows.into_iter())
+                    {
                         if gid == 0 || uid.is_empty() {
                             continue;
                         }
@@ -302,5 +364,29 @@ impl AuxData {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_failures_are_summarized_in_warnings() {
+        let mut data = AuxData::default();
+        let rows: Vec<rusqlite::Result<i32>> = vec![
+            Ok(1),
+            Err(rusqlite::Error::InvalidQuery),
+            Ok(2),
+            Err(rusqlite::Error::InvalidQuery),
+        ];
+        let out = data.collect_rows("t", rows.into_iter());
+        assert_eq!(out, vec![1, 2]);
+        assert_eq!(data.warnings.len(), 1, "多行失败只写一条汇总");
+        assert!(data.warnings[0].contains("2 行"));
+
+        let ok: Vec<rusqlite::Result<i32>> = vec![Ok(3)];
+        data.collect_rows("t2", ok.into_iter());
+        assert_eq!(data.warnings.len(), 1, "全部成功不产生警告");
     }
 }

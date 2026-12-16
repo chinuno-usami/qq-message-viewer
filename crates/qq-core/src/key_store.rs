@@ -51,8 +51,21 @@ pub fn save_key(key: &Passphrase) -> CoreResult<PathBuf> {
         let mut data = Vec::with_capacity(FILE_MAGIC.len() + blob.len());
         data.extend_from_slice(FILE_MAGIC);
         data.extend_from_slice(&blob);
-        std::fs::write(&path, &data)
-            .map_err(|e| CoreError::KeyStore(format!("写入 {} 失败: {e}", path.display())))?;
+        // 原子写入：先写同目录临时文件并落盘，再 rename 覆盖，避免中断留下损坏文件
+        let tmp = path.with_extension("tmp");
+        let write_tmp = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&data)?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp().and_then(|_| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(CoreError::KeyStore(format!(
+                "写入 {} 失败: {e}",
+                path.display()
+            )));
+        }
         Ok(path)
     }
     #[cfg(not(windows))]
@@ -81,7 +94,7 @@ pub fn load_saved_key() -> CoreResult<Option<Passphrase>> {
                 )))
             }
         };
-        if data.len() <= FILE_MAGIC.len() || &data[..FILE_MAGIC.len()] != &FILE_MAGIC[..] {
+        if data.len() <= FILE_MAGIC.len() || data[..FILE_MAGIC.len()] != FILE_MAGIC[..] {
             return Err(CoreError::KeyStore(format!(
                 "{} 格式无效或已损坏",
                 path.display()
@@ -246,6 +259,9 @@ mod dpapi {
         };
         if !output.pb_data.is_null() {
             unsafe {
+                // 释放前清零 DPAPI 返回的明文缓冲区
+                let buf = std::slice::from_raw_parts_mut(output.pb_data, output.cb_data as usize);
+                zeroize::Zeroize::zeroize(buf);
                 LocalFree(output.pb_data as *mut c_void);
             }
         }

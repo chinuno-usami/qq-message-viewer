@@ -23,23 +23,47 @@ pub enum VfsError {
     BadFile(String),
 }
 
+impl std::fmt::Display for VfsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VfsError::HmacFail(p) => write!(f, "第 {} 页 HMAC 校验失败", p),
+            VfsError::Io(m) => write!(f, "读取错误: {}", m),
+            VfsError::BadFile(m) => write!(f, "文件异常: {}", m),
+        }
+    }
+}
+
+/// VFS 错误旁路通道：记录**最近一次**错误与自上次 take 以来的错误次数。
+/// 记录最近错误（而非首个）可避免早先已被容错跳过的坏页错误残留，
+/// 导致后续失败被误报为旧页号。
 #[derive(Default)]
 pub struct VfsState {
     last: Mutex<Option<VfsError>>,
+    count: AtomicU64,
 }
 
 impl VfsState {
     pub fn set(&self, e: VfsError) {
+        self.count.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut g) = self.last.lock() {
-            if g.is_none() {
-                *g = Some(e);
-            }
+            *g = Some(e);
         }
     }
     pub fn take_last(&self) -> Option<VfsError> {
+        self.count.store(0, Ordering::Relaxed);
         self.last.lock().ok().and_then(|mut g| g.take())
     }
+    /// 取出最近错误及累计次数（并清空）。
+    pub fn take_with_count(&self) -> Option<(VfsError, u64)> {
+        let n = self.count.swap(0, Ordering::Relaxed);
+        self.last
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .map(|e| (e, n.max(1)))
+    }
     pub fn clear(&self) {
+        self.count.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.last.lock() {
             *g = None;
         }
@@ -82,9 +106,19 @@ impl OffsetVfs {
             state: state.clone(),
         });
         let config_ptr = Arc::as_ptr(&config);
+        // 临时文件委托给默认 VFS：szOsFile 需容纳二者中较大的文件结构
+        let dflt_sz = unsafe {
+            let d = ffi::sqlite3_vfs_find(std::ptr::null());
+            if d.is_null() {
+                0
+            } else {
+                (*d).szOsFile
+            }
+        };
+        let sz_os_file = (std::mem::size_of::<OffsetFile>() as c_int).max(dflt_sz);
         let vfs = Box::new(ffi::sqlite3_vfs {
             iVersion: 2,
-            szOsFile: std::mem::size_of::<OffsetFile>() as c_int,
+            szOsFile: sz_os_file,
             mxPathname: 4096,
             pNext: std::ptr::null_mut(),
             zName: cname.as_ptr(),
@@ -203,6 +237,26 @@ static OFFSET_IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xUnfetch: None,
 };
 
+/// 用默认 VFS 打开临时文件。默认 VFS 的 xOpen 会把自身的 pMethods 写入 `file`，
+/// 之后 SQLite 直接通过该方法表读写/关闭，不再经过本 VFS 的 io 方法。
+unsafe fn open_temp_with_default(
+    vfs: *mut ffi::sqlite3_vfs,
+    z_name: *const c_char,
+    file: *mut ffi::sqlite3_file,
+    flags: c_int,
+    p_out_flags: *mut c_int,
+) -> c_int {
+    let dflt = ffi::sqlite3_vfs_find(std::ptr::null());
+    // 默认 VFS 不能是自身，且其文件结构须能放进本 VFS 预留的空间
+    if dflt.is_null() || dflt == vfs || (*dflt).szOsFile > (*vfs).szOsFile {
+        return ffi::SQLITE_CANTOPEN;
+    }
+    match (*dflt).xOpen {
+        Some(open) => open(dflt, z_name, file, flags, p_out_flags),
+        None => ffi::SQLITE_CANTOPEN,
+    }
+}
+
 unsafe extern "C" fn vfs_x_open(
     vfs: *mut ffi::sqlite3_vfs,
     z_name: *const c_char,
@@ -210,15 +264,26 @@ unsafe extern "C" fn vfs_x_open(
     flags: c_int,
     p_out_flags: *mut c_int,
 ) -> c_int {
-    if z_name.is_null() || file.is_null() || vfs.is_null() {
+    if file.is_null() || vfs.is_null() {
+        return ffi::SQLITE_CANTOPEN;
+    }
+    let is_main = flags & ffi::SQLITE_OPEN_MAIN_DB != 0;
+    if !is_main {
+        // 临时库/临时日志/子日志（排序溢出、大 IN 临时表等）委托默认 VFS；
+        // 它们与主库无关，不涉及解密。其余 sidecar（-wal/-journal 等）仍拒绝。
+        const TEMP_MASK: c_int = ffi::SQLITE_OPEN_TEMP_DB
+            | ffi::SQLITE_OPEN_TEMP_JOURNAL
+            | ffi::SQLITE_OPEN_TRANSIENT_DB
+            | ffi::SQLITE_OPEN_SUBJOURNAL;
+        if flags & TEMP_MASK != 0 {
+            return open_temp_with_default(vfs, z_name, file, flags, p_out_flags);
+        }
+        return ffi::SQLITE_CANTOPEN;
+    }
+    if z_name.is_null() {
         return ffi::SQLITE_CANTOPEN;
     }
     let name = CStr::from_ptr(z_name).to_string_lossy().to_string();
-    let is_main = flags & ffi::SQLITE_OPEN_MAIN_DB != 0;
-    if !is_main {
-        // 只读、immutable 模式下不应打开 sidecar/temp 文件；如需临时表使用内存。
-        return ffi::SQLITE_CANTOPEN;
-    }
     // 传递进来的可能是 URI（file:...?immutable=1）或普通路径
     let path_str = strip_uri(&name);
     let path = PathBuf::from(&path_str);

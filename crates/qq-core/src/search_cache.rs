@@ -105,6 +105,8 @@ pub struct CacheBuildStats {
     pub sessions_total: usize,
     pub sessions_processed: usize,
     pub messages_added: usize,
+    /// 校对最新窗口时因主库已删除/撤回而从缓存移除的条数。
+    pub messages_removed: usize,
     pub truncated: bool,
     pub damaged_sessions: usize,
     /// 最近一个因主库读取失败而被跳过的会话错误（用于提示）。
@@ -292,6 +294,7 @@ impl SearchCache {
             };
             added += outcome.added;
             stats.messages_added = added;
+            stats.messages_removed += outcome.removed;
             stats.sessions_processed += 1;
             stats.truncated |= outcome.truncated;
             if outcome.damaged {
@@ -357,66 +360,27 @@ impl SearchCache {
         let mut budget_left = budget;
         let cursor = self.load_cursor(session).map_err(SyncError::Cache)?;
 
-        // 1) 已有完整缓存：校对最新窗口 + 向新追加
+        // 1) 已有完整缓存：先从旧 newest 游标向新分页追加，再校对最新窗口。
+        //    注意顺序：若先读 Latest 窗口并把 newest 推到窗口末尾，再 After(newest)
+        //    就会跳过“旧 newest 与窗口起点之间”的消息（两次同步间新增 > RECENT_RESCAN 时永久丢失）。
         if let Some(mut cur) = cursor.clone().filter(|c| c.complete) {
-            // 1a) 校对最新窗口（不计入预算：只更新/补齐已存在区间）
-            let recent = db
-                .fetch_page(session, PageAnchor::Latest, RECENT_RESCAN)
-                .map_err(SyncError::Source)?;
-            out.damaged |= recent.damaged;
-            if let Some(last) = recent.messages.last() {
-                if cursor_after(last, &cur) {
-                    cur.newest_time = last.time;
-                    cur.newest_seq = last.seq;
-                    cur.newest_msg_id = last.msg_id;
-                }
+            if !self.append_newer(db, session, &mut cur, page_size, &mut budget_left, &mut out)? {
+                // 预算耗尽：游标停在已追加处，下次继续；本轮不做校对，避免越过缺口
+                return Ok(out);
             }
-            out.added += self
-                .commit_page(session, &recent.messages, &cur, true)
-                .map_err(SyncError::Cache)?;
-            if let Some(b) = budget_left.as_mut() {
-                *b = b.saturating_sub(out.added);
-            }
-
-            // 1b) 新消息超过校对窗口时继续向新追加
-            let mut anchor = PageAnchor::After(cur.newest());
-            loop {
-                let want = match budget_left {
-                    Some(0) => {
-                        out.truncated = true;
-                        break;
-                    }
-                    Some(n) => page_size.min(n),
-                    None => page_size,
-                };
-                let page = db
-                    .fetch_page(session, anchor, want)
-                    .map_err(SyncError::Source)?;
-                out.damaged |= page.damaged;
-                let Some(last) = page.messages.last() else {
-                    break;
-                };
-                cur.newest_time = last.time;
-                cur.newest_seq = last.seq;
-                cur.newest_msg_id = last.msg_id;
-                let n = self
-                    .commit_page(session, &page.messages, &cur, false)
-                    .map_err(SyncError::Cache)?;
-                out.added += n;
-                if let Some(b) = budget_left.as_mut() {
-                    *b = b.saturating_sub(n);
-                }
-                if !page.has_more {
-                    break;
-                }
-                anchor = PageAnchor::After(cur.newest());
-            }
+            self.rescan_recent(db, session, &mut cur, &mut out)?;
             return Ok(out);
         }
 
         // 2) 首次或未完成：需要向旧补齐
         let mut cur = match cursor {
-            Some(c) => c,
+            Some(mut c) => {
+                // 未完成会话期间也可能有新消息：先从 newest 向新追加，再继续向旧补齐
+                if !self.append_newer(db, session, &mut c, page_size, &mut budget_left, &mut out)? {
+                    return Ok(out);
+                }
+                c
+            }
             None => {
                 let want = match budget_left {
                     Some(0) => {
@@ -500,6 +464,92 @@ impl SearchCache {
         }
     }
 
+    /// 从 `cur.newest` 起向新分页追加（每页与游标同事务提交）。
+    /// 返回 `false` 表示预算耗尽（`out.truncated` 已置位），调用方应停止本会话。
+    fn append_newer(
+        &mut self,
+        db: &NtDatabase,
+        session: &Session,
+        cur: &mut SessionCursor,
+        page_size: usize,
+        budget_left: &mut Option<usize>,
+        out: &mut SyncOutcome,
+    ) -> Result<bool, SyncError> {
+        loop {
+            let want = match *budget_left {
+                Some(0) => {
+                    out.truncated = true;
+                    return Ok(false);
+                }
+                Some(n) => page_size.min(n),
+                None => page_size,
+            };
+            let page = db
+                .fetch_page(session, PageAnchor::After(cur.newest()), want)
+                .map_err(SyncError::Source)?;
+            out.damaged |= page.damaged;
+            let Some(last) = page.messages.last() else {
+                return Ok(true);
+            };
+            cur.newest_time = last.time;
+            cur.newest_seq = last.seq;
+            cur.newest_msg_id = last.msg_id;
+            let n = self
+                .commit_page(session, &page.messages, cur, false)
+                .map_err(SyncError::Cache)?;
+            out.added += n;
+            if let Some(b) = budget_left.as_mut() {
+                *b = b.saturating_sub(n);
+            }
+            if !page.has_more {
+                return Ok(true);
+            }
+        }
+    }
+
+    /// 校对最新 `RECENT_RESCAN` 条（不计入预算）：更新编辑过的文本，
+    /// 并删除缓存中位于该窗口范围内、但主库已不存在（删除/撤回）的消息。
+    fn rescan_recent(
+        &mut self,
+        db: &NtDatabase,
+        session: &Session,
+        cur: &mut SessionCursor,
+        out: &mut SyncOutcome,
+    ) -> Result<(), SyncError> {
+        let recent = db
+            .fetch_page(session, PageAnchor::Latest, RECENT_RESCAN)
+            .map_err(SyncError::Source)?;
+        out.damaged |= recent.damaged;
+        if let Some(last) = recent.messages.last() {
+            if cursor_after(session, last, cur) {
+                cur.newest_time = last.time;
+                cur.newest_seq = last.seq;
+                cur.newest_msg_id = last.msg_id;
+            }
+        }
+        // 受损读取会跳过坏行，不能据此判定“主库已删除”，只做 upsert
+        let prune = if recent.damaged {
+            None
+        } else {
+            // has_more=false 表示窗口即整个会话：窗口外的缓存行同样已不存在
+            Some((recent.has_more, recent.messages.first().map(msg_cursor)))
+        };
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| SyncError::Cache(CoreError::classify_sqlite(e)))?;
+        out.added += write_messages(&tx, &recent.messages, true).map_err(SyncError::Cache)?;
+        if let Some((has_more, lower)) = prune {
+            let lower = if has_more { lower } else { None };
+            out.removed += delete_stale(&tx, session, &recent.messages, lower.as_ref())
+                .map_err(SyncError::Cache)?;
+        }
+        write_cursor(&tx, session, cur).map_err(SyncError::Cache)?;
+        tx.commit()
+            .map_err(|e| SyncError::Cache(CoreError::classify_sqlite(e)))?;
+        Ok(())
+    }
+
     /// 搜索缓存；`limit` 默认 100（0 按 100 处理）。结果按时间/序号倒序（最新命中优先）。
     pub fn search(
         &self,
@@ -525,7 +575,10 @@ impl SearchCache {
         } else {
             sql.push_str("SELECT m.msg_id,m.table_name,m.chat_id,m.peer_uid,m.time,m.seq,m.sender_uid,m.sender_qq,m.sender_name,m.sender_card,m.is_self,m.text \
                          FROM cached_messages m WHERE lower(m.text) LIKE ? ESCAPE '\\'");
-            args.push(format!("%{}%", escape_like(&q.to_lowercase())).into());
+            // 注意：SQLite 内置 lower() 仅转换 ASCII，因此查询侧也只做 ASCII 小写，
+            // 保证两边折叠规则一致：非 ASCII 字母按原样（区分大小写）匹配，
+            // 中文无大小写不受影响；需要完整 Unicode 折叠时应启用 ICU 扩展。
+            args.push(format!("%{}%", escape_like(&q.to_ascii_lowercase())).into());
         }
         if let Some(t) = &filter.table_name {
             sql.push_str(" AND m.table_name = ?");
@@ -588,6 +641,7 @@ impl SearchCache {
 #[derive(Debug, Default)]
 struct SyncOutcome {
     added: usize,
+    removed: usize,
     truncated: bool,
     damaged: bool,
 }
@@ -626,9 +680,84 @@ impl SessionCursor {
     }
 }
 
-/// 消息是否排在游标 newest 之后（与主库分页排序一致：time, seq, msg_id）。
-fn cursor_after(m: &Message, c: &SessionCursor) -> bool {
-    (m.time, m.seq, m.msg_id) > (c.newest_time, c.newest_seq, c.newest_msg_id)
+/// 会话分页主键列：与主库 `fetch_page` 一致（c2c 按 time，群/数据线按 seq，次序 msg_id）。
+fn session_key_is_time(session: &Session) -> bool {
+    session.id.table == "c2c_msg_table"
+}
+
+fn msg_cursor(m: &Message) -> Cursor {
+    Cursor {
+        time: m.time,
+        seq: m.seq,
+        msg_id: m.msg_id,
+    }
+}
+
+/// 消息是否排在游标 newest 之后（与主库分页排序一致）。
+fn cursor_after(session: &Session, m: &Message, c: &SessionCursor) -> bool {
+    if session_key_is_time(session) {
+        (m.time, m.msg_id) > (c.newest_time, c.newest_msg_id)
+    } else {
+        (m.seq, m.msg_id) > (c.newest_seq, c.newest_msg_id)
+    }
+}
+
+/// 删除缓存中该会话位于 `lower` 之后（含）的、但不在 `keep` 里的消息（同步 FTS），返回删除条数。
+/// `lower = None` 表示整个会话范围。
+fn delete_stale(
+    conn: &Connection,
+    session: &Session,
+    keep: &[Message],
+    lower: Option<&Cursor>,
+) -> CoreResult<usize> {
+    let keep: std::collections::HashSet<i64> = keep.iter().map(|m| m.msg_id).collect();
+    let key_col = if session_key_is_time(session) {
+        "time"
+    } else {
+        "seq"
+    };
+    let mut sql =
+        String::from("SELECT msg_id,text FROM cached_messages WHERE table_name=?1 AND chat_id=?2");
+    let mut args: Vec<rusqlite::types::Value> =
+        vec![session.id.table.clone().into(), session.id.chat_id.into()];
+    if let Some(c) = lower {
+        let k = if session_key_is_time(session) {
+            c.time
+        } else {
+            c.seq
+        };
+        sql.push_str(&format!(
+            " AND ({key_col} > ?3 OR ({key_col} = ?3 AND msg_id >= ?4))"
+        ));
+        args.push(k.into());
+        args.push(c.msg_id.into());
+    }
+    let stale: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare(&sql).map_err(CoreError::classify_sqlite)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(CoreError::classify_sqlite)?;
+        let mut v = Vec::new();
+        for row in rows {
+            let (id, text) = row.map_err(CoreError::classify_sqlite)?;
+            if !keep.contains(&id) {
+                v.push((id, text));
+            }
+        }
+        v
+    };
+    for (id, text) in &stale {
+        conn.execute(
+            "INSERT INTO cached_messages_fts(cached_messages_fts,rowid,text) VALUES('delete',?1,?2)",
+            params![id, text],
+        )
+        .map_err(CoreError::classify_sqlite)?;
+        conn.execute("DELETE FROM cached_messages WHERE msg_id=?1", params![id])
+            .map_err(CoreError::classify_sqlite)?;
+    }
+    Ok(stale.len())
 }
 
 fn write_cursor(conn: &Connection, session: &Session, c: &SessionCursor) -> CoreResult<()> {

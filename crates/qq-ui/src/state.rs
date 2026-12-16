@@ -156,11 +156,22 @@ impl UiState {
         Ok(state)
     }
 
+    /// 记录操作结果：失败时写入 `error`，成功时清除上一次遗留的错误。
+    /// 各 `*_inner` 成功路径不会自行设置 `error`，因此成功时清空是安全的。
     fn record<T>(&mut self, res: CoreResult<T>) -> CoreResult<T> {
-        if let Err(e) = &res {
-            self.error = Some(e.to_string());
+        match &res {
+            Ok(_) => self.error = None,
+            Err(e) => self.error = Some(e.to_string()),
         }
         res
+    }
+
+    /// 后台结果是否仍属于当前选中会话（用于丢弃切换会话后迟到的分页/跳转结果）。
+    pub fn is_current_session(&self, session: &Session) -> bool {
+        self.selected
+            .as_ref()
+            .map(|s| same_session(s, session))
+            .unwrap_or(false)
     }
 
     pub fn session_key(session: &Session) -> String {
@@ -210,10 +221,14 @@ impl UiState {
             if let Some(fresh) = self.all_sessions.iter().find(|s| same_session(s, &sel)) {
                 self.selected = Some(fresh.clone());
             } else {
+                // 选中会话已不存在：清空与之绑定的消息、搜索结果与加载状态
                 self.selected = None;
                 self.messages.clear();
+                self.search_results.clear();
                 self.has_more_older = false;
                 self.has_more_newer = false;
+                self.damaged = false;
+                self.loading = false;
             }
         }
         self.status = format!("已刷新会话列表（{} 个会话）", self.all_sessions.len());
@@ -329,7 +344,6 @@ impl UiState {
     pub fn apply_older_page(&mut self, mut page: MessagePage) -> usize {
         self.apply_media(&mut page.messages);
         let added = page.messages.len();
-        self.has_more_older = page.has_more;
         self.damaged |= page.damaged;
         // 新页只可能与当前头部重叠：只对边界附近去重，避免每次全量建集合
         let window = (added * 2).max(64).min(self.messages.len());
@@ -339,6 +353,8 @@ impl UiState {
             .into_iter()
             .filter(|m| !existing.contains(&m.msg_id))
             .collect();
+        // 空页或整页重复说明游标已无法前进，停止继续向旧加载，避免无限重复请求
+        self.has_more_older = page.has_more && !older.is_empty();
         if !older.is_empty() {
             let current = std::mem::take(&mut self.messages);
             self.messages = older;
@@ -351,6 +367,14 @@ impl UiState {
         }
         self.status = format!("已加载更早消息 +{}（共 {} 条）", added, self.messages.len());
         added
+    }
+
+    /// 带会话校验的 [`Self::apply_older_page`]：结果不属于当前会话时丢弃并返回 `None`。
+    pub fn apply_older_page_for(&mut self, session: &Session, page: MessagePage) -> Option<usize> {
+        if !self.is_current_session(session) {
+            return None;
+        }
+        Some(self.apply_older_page(page))
     }
 
     pub fn load_newer(&mut self) -> CoreResult<usize> {
@@ -387,7 +411,6 @@ impl UiState {
     pub fn apply_newer_page(&mut self, mut page: MessagePage) -> usize {
         self.apply_media(&mut page.messages);
         let added = page.messages.len();
-        self.has_more_newer = page.has_more && added > 0;
         self.damaged |= page.damaged;
         let len = self.messages.len();
         let window = (added * 2).max(64).min(len);
@@ -395,11 +418,15 @@ impl UiState {
             .iter()
             .map(|m| m.msg_id)
             .collect();
+        let mut appended = 0usize;
         for m in page.messages {
             if !existing.contains(&m.msg_id) {
                 self.messages.push(m);
+                appended += 1;
             }
         }
+        // 空页或整页重复说明游标已无法前进，停止继续向新加载
+        self.has_more_newer = page.has_more && appended > 0;
         // 窗口化：超过上限时丢弃最旧一端（可再通过“加载更早”取回）
         if self.messages.len() > MAX_LOADED_MESSAGES {
             let drop_n = self.messages.len() - MAX_LOADED_MESSAGES;
@@ -408,6 +435,14 @@ impl UiState {
         }
         self.status = format!("已加载更新消息 +{}（共 {} 条）", added, self.messages.len());
         added
+    }
+
+    /// 带会话校验的 [`Self::apply_newer_page`]：结果不属于当前会话时丢弃并返回 `None`。
+    pub fn apply_newer_page_for(&mut self, session: &Session, page: MessagePage) -> Option<usize> {
+        if !self.is_current_session(session) {
+            return None;
+        }
+        Some(self.apply_newer_page(page))
     }
 
     pub fn jump_to_time(&mut self, timestamp: i64) -> CoreResult<()> {
@@ -472,13 +507,34 @@ impl UiState {
     }
 
     /// 应用后台取回的“时间跳转”结果。
+    /// 搜索结果属于同一会话，跳转后仍有效（点击搜索结果跳转时也走此路径），因此保留不清。
     pub fn apply_time_jump(&mut self, timestamp: i64, mut page: MessagePage, has_newer: bool) {
         self.apply_media(&mut page.messages);
         self.messages = page.messages;
         self.has_more_older = page.has_more;
         self.has_more_newer = has_newer;
         self.damaged = page.damaged;
-        self.status = format!("已跳转到时间点 {}（{} 条）", timestamp, self.messages.len());
+        self.loading = false;
+        self.status = if self.messages.is_empty() {
+            format!("时间点 {} 附近没有消息", timestamp)
+        } else {
+            format!("已跳转到时间点 {}（{} 条）", timestamp, self.messages.len())
+        };
+    }
+
+    /// 带会话校验的 [`Self::apply_time_jump`]：结果不属于当前会话时丢弃并返回 `false`。
+    pub fn apply_time_jump_for(
+        &mut self,
+        session: &Session,
+        timestamp: i64,
+        page: MessagePage,
+        has_newer: bool,
+    ) -> bool {
+        if !self.is_current_session(session) {
+            return false;
+        }
+        self.apply_time_jump(timestamp, page, has_newer);
+        true
     }
 
     /// 应用后台取回的精确跳转结果，返回目标消息在 `messages` 中的索引。
@@ -495,13 +551,18 @@ impl UiState {
                 self.has_more_older = page.has_more;
                 self.has_more_newer = has_newer;
                 self.damaged = page.damaged;
+                self.loading = false;
                 self.error = None;
-                self.status = format!(
-                    "已定位到消息 #{}（第 {} 条，共 {} 条）",
-                    msg_id,
-                    index + 1,
-                    self.messages.len()
-                );
+                self.status = if self.messages.is_empty() {
+                    format!("未能载入消息 #{} 附近的内容", msg_id)
+                } else {
+                    format!(
+                        "已定位到消息 #{}（第 {} 条，共 {} 条）",
+                        msg_id,
+                        index + 1,
+                        self.messages.len()
+                    )
+                };
                 index
             }
             JumpTarget::Time(page, has_newer) => {
@@ -511,14 +572,32 @@ impl UiState {
                     .iter()
                     .rposition(|m| m.time <= timestamp)
                     .unwrap_or_else(|| self.messages.len().saturating_sub(1));
-                self.status = format!(
-                    "未找到消息 #{}，已按时间定位到最近一条（第 {} 条）",
-                    msg_id,
-                    index + 1
-                );
+                self.status = if self.messages.is_empty() {
+                    format!("未找到消息 #{}，该时间点附近也没有消息", msg_id)
+                } else {
+                    format!(
+                        "未找到消息 #{}，已按时间定位到最近一条（第 {} 条）",
+                        msg_id,
+                        index + 1
+                    )
+                };
                 index
             }
         }
+    }
+
+    /// 带会话校验的 [`Self::apply_jump`]：结果不属于当前会话时丢弃并返回 `None`。
+    pub fn apply_jump_for(
+        &mut self,
+        session: &Session,
+        msg_id: i64,
+        timestamp: i64,
+        target: JumpTarget,
+    ) -> Option<usize> {
+        if !self.is_current_session(session) {
+            return None;
+        }
+        Some(self.apply_jump(msg_id, timestamp, target))
     }
 
     /// 跳转到指定会话并应用该会话内的精确/时间定位结果。
@@ -630,6 +709,11 @@ impl UiState {
     }
 
     /// 打开/创建本地 FTS5 搜索缓存。
+    /// 挂上已在后台线程打开的搜索缓存（避免在 UI 线程打开 SQLite）。
+    pub fn set_search_cache(&mut self, cache: SearchCache) {
+        self.search_cache = Some(cache);
+    }
+
     pub fn open_search_cache(&mut self, path: &Path) -> CoreResult<()> {
         let res = SearchCache::open(path).map(|c| {
             self.search_cache = Some(c);
@@ -673,6 +757,7 @@ impl UiState {
             Ok(hits) => {
                 let n = hits.len();
                 self.cache_results = hits;
+                self.error = None;
                 self.status = format!("缓存搜索完成，命中 {} 条", n);
                 Ok(n)
             }

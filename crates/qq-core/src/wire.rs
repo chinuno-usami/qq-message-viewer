@@ -71,7 +71,7 @@ impl<'a> Cursor<'a> {
                 self.read_bytes(4)?;
             }
             2 => {
-                let len = self.read_varint()? as usize;
+                let len = to_len(self.read_varint()?)?;
                 self.read_bytes(len)?;
             }
             _ => return Err(wire_err("未知 wire type")),
@@ -87,7 +87,7 @@ impl<'a> Cursor<'a> {
                 return Err(wire_err("group 未闭合"));
             }
             let tag = self.read_varint()?;
-            let number = (tag >> 3) as u32;
+            let number = tag_number(tag)?;
             let wire = (tag & 7) as u8;
             match wire {
                 4 => {
@@ -115,13 +115,30 @@ fn wire_err(m: &str) -> CoreError {
     CoreError::InvalidWire(m.to_string())
 }
 
+/// protobuf 字段号上限（2^29 - 1）。
+const MAX_FIELD_NUMBER: u64 = (1 << 29) - 1;
+
+/// 从 tag 取字段号；超出 protobuf 合法范围返回错误，避免 `as u32` 截断后误匹配。
+fn tag_number(tag: u64) -> CoreResult<u32> {
+    let n = tag >> 3;
+    if n > MAX_FIELD_NUMBER {
+        return Err(wire_err("字段号超界"));
+    }
+    Ok(n as u32)
+}
+
+/// length-delimited 长度转 usize；32 位平台上超界返回错误而非截断。
+fn to_len(v: u64) -> CoreResult<usize> {
+    usize::try_from(v).map_err(|_| wire_err("length-delimited 长度超界"))
+}
+
 /// 解析顶层 protobuf 字段。遇到 group 跳过；畸形数据返回错误（调用方降级），绝不 panic。
 pub fn parse_fields(data: &[u8]) -> CoreResult<Vec<Field>> {
     let mut cur = Cursor { data, pos: 0 };
     let mut out = Vec::new();
     while cur.pos < cur.data.len() {
         let tag = cur.read_varint()?;
-        let number = (tag >> 3) as u32;
+        let number = tag_number(tag)?;
         let wire = (tag & 7) as u8;
         if number == 0 {
             return Err(wire_err("字段号为 0"));
@@ -146,7 +163,7 @@ pub fn parse_fields(data: &[u8]) -> CoreResult<Vec<Field>> {
                 });
             }
             2 => {
-                let len = cur.read_varint()? as usize;
+                let len = to_len(cur.read_varint()?)?;
                 let b = cur.read_bytes(len)?;
                 out.push(Field {
                     number,
@@ -195,6 +212,51 @@ mod tests {
         let f = parse_fields(&ok).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].varint_value, 9);
+    }
+    #[test]
+    fn oversized_field_number_is_error() {
+        // tag = (2^32 + 1) << 3：as u32 截断后会变成字段 1，应报错
+        let mut data = Vec::new();
+        let mut v: u64 = ((1u64 << 32) + 1) << 3;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            data.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        data.push(0x01);
+        assert!(parse_fields(&data).is_err());
+        // 最大合法字段号 2^29-1 仍可解析
+        let max = MAX_FIELD_NUMBER << 3;
+        let mut data = Vec::new();
+        let mut v = max;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            data.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+        data.push(0x05);
+        let f = parse_fields(&data).unwrap();
+        assert_eq!(f[0].number as u64, MAX_FIELD_NUMBER);
+    }
+    #[test]
+    fn huge_length_is_error() {
+        // field 2 bytes, len = u64::MAX
+        let mut data = vec![0x12u8];
+        data.extend_from_slice(&[0xff; 9]);
+        data.push(0x01);
+        assert!(parse_fields(&data).is_err());
     }
     #[test]
     fn truncated_is_error_not_panic() {

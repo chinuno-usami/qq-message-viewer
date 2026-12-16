@@ -12,10 +12,11 @@ default = []
 bundled-sqlite = ["rusqlite/bundled"]
 
 [dependencies]
-aes = "0.8"
+aes = { version = "0.8", features = ["zeroize"] }
 sha1 = "0.10"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+zeroize = "=1.9.2"
 
 # Linux 使用系统 SQLite（便于本机沙盒构建）；Windows 交叉/本机构建用 bundled，
 # 避免依赖目标机 pkg-config / 预装 sqlite3。

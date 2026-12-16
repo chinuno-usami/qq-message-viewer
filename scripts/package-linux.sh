@@ -14,8 +14,10 @@ STAGE="$OUT/qq-viewer-linux-x64"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp "$BIN" "$STAGE/qq-viewer"
-if [[ -x target/release/qq-cli ]]; then
-  cp target/release/qq-cli "$STAGE/qq-cli"
+# qq-cli 默认取与 qq-viewer 同目录的产物（与自定义 BIN 保持一致），可用第 3 个参数覆盖
+CLI_BIN="${3:-$(dirname "$BIN")/qq-cli}"
+if [[ -x "$CLI_BIN" ]]; then
+  cp "$CLI_BIN" "$STAGE/qq-cli"
 fi
 cp "packaging/使用说明.txt" "$STAGE/使用说明.txt"
 [[ -f README.md ]] && cp README.md "$STAGE/README.md"

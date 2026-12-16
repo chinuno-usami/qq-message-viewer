@@ -45,7 +45,7 @@ fn varint(mut v: u64) -> Vec<u8> {
     out
 }
 fn f_varint(num: u32, v: u64) -> Vec<u8> {
-    let mut out = varint(((num as u64) << 3) | 0);
+    let mut out = varint((num as u64) << 3);
     out.extend(varint(v));
     out
 }
@@ -99,6 +99,7 @@ CREATE TABLE dataline_msg_table(
 CREATE TABLE recent_contact_v3_table([40021] TEXT,[40094] TEXT,[40050] INTEGER);
 "#;
 
+#[allow(clippy::too_many_arguments)]
 fn insert_msg(
     conn: &Connection,
     table: &str,
@@ -186,7 +187,7 @@ fn build_small_db(dir: &Path) -> PathBuf {
         let mut n: i32 = 48;
         let rc = rusqlite::ffi::sqlite3_file_control(
             conn.handle(),
-            b"main\0".as_ptr() as *const _,
+            c"main".as_ptr() as *const _,
             38, // SQLITE_FCNTL_RESERVE_BYTES
             &mut n as *mut _ as *mut _,
         );
@@ -559,7 +560,7 @@ fn corrupt_page_tolerant_paging() {
         let mut n: i32 = 48;
         let rc = rusqlite::ffi::sqlite3_file_control(
             conn.handle(),
-            b"main\0".as_ptr() as *const _,
+            c"main".as_ptr() as *const _,
             38, // SQLITE_FCNTL_RESERVE_BYTES
             &mut n as *mut _ as *mut _,
         );
@@ -678,7 +679,7 @@ fn cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
     let cipher = Aes256::new_from_slice(key).unwrap();
     let mut out = Vec::with_capacity(plain.len());
     let mut prev = *iv;
-    for chunk in plain.chunks_exact(16) {
+    for chunk in plain.as_chunks::<16>().0 {
         let mut block = [0u8; 16];
         for i in 0..16 {
             block[i] = chunk[i] ^ prev[i];
@@ -751,7 +752,7 @@ fn encrypted_db_open_and_wrong_key() {
 
     {
         let mut f = std::fs::File::open(&enc).unwrap();
-        f.seek(SeekFrom::Start(NT_HEADER_LEN as u64)).unwrap();
+        f.seek(SeekFrom::Start(NT_HEADER_LEN)).unwrap();
         let mut rawp = vec![0u8; CIPHER_PAGE_SIZE];
         f.read_exact(&mut rawp).unwrap();
         let mut salt = [0u8; 16];
@@ -1104,4 +1105,340 @@ fn weird_path_with_percent_space_and_unicode_opens() {
     assert_eq!(db.list_sessions().unwrap().len(), 4);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 与 search_cache.rs 中 RECENT_RESCAN 保持一致（私有常量，测试里以更大的数量覆盖）。
+const RECENT_RESCAN: i64 = 200;
+
+/// 向 c2c 会话 chat_id=10 追加 `n` 条消息；msg_id 从 `start_id` 起，时间晰于已有消息。
+fn append_alice_msgs(db_path: &Path, start_id: i64, n: i64, text_of: impl Fn(i64) -> String) {
+    let conn = Connection::open(db_path).unwrap();
+    conn.execute_batch("BEGIN").unwrap();
+    for i in 0..n {
+        let id = start_id + i;
+        insert_msg(
+            &conn,
+            "c2c_msg_table",
+            id,
+            id,
+            10,
+            "u_alice",
+            "u_alice",
+            1001,
+            1001,
+            100_000 + id,
+            2,
+            "",
+            "Alice",
+            Some(&msg_body_text(&text_of(id))),
+        );
+    }
+    conn.execute_batch("COMMIT").unwrap();
+}
+
+fn main_db_count(db_path: &Path) -> i64 {
+    let conn = Connection::open(db_path).unwrap();
+    let mut total = 0;
+    for t in ["c2c_msg_table", "group_msg_table"] {
+        total += conn
+            .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(0);
+    }
+    total
+}
+
+#[test]
+fn search_cache_catches_up_more_than_rescan_window() {
+    let dir = temp_dir("cache-gap");
+    let db_path = build_small_db(&dir);
+    let mut cache = SearchCache::open_in_memory().unwrap();
+    {
+        let db = NtDatabase::open(&db_path, None).unwrap();
+        cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+    }
+    assert_eq!(cache.stats().unwrap().incomplete_sessions, 0);
+    // 两次同步之间新增超过 RECENT_RESCAN 条：中间段不在最新窗口内，也必须进缓存
+    let n = RECENT_RESCAN + 50;
+    let mid = 10_000 + 20;
+    append_alice_msgs(&db_path, 10_000, n, |id| {
+        if id == mid {
+            "gapmarker 中间消息".into()
+        } else {
+            format!("bulk {id}")
+        }
+    });
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    let b = cache
+        .sync_db(
+            &db,
+            &CacheBuildOptions {
+                page_size: 37,
+                ..CacheBuildOptions::new()
+            },
+        )
+        .unwrap();
+    assert_eq!(b.messages_added as i64, n, "stats={:?}", cache.stats());
+    assert_eq!(b.messages_removed, 0);
+    let st = cache.stats().unwrap();
+    assert_eq!(st.messages, main_db_count(&db_path));
+    assert_eq!(st.incomplete_sessions, 0);
+    let hits = cache
+        .search("gapmarker", &CacheSearchFilter::default(), 10)
+        .unwrap();
+    assert_eq!(hits.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![mid]);
+    // 再次同步应幂等
+    let b = cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+    assert_eq!((b.messages_added, b.messages_removed), (0, 0));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_cache_incomplete_session_picks_up_new_messages() {
+    let dir = temp_dir("cache-incomplete");
+    let db_path = build_small_db(&dir);
+    let mut cache = SearchCache::open_in_memory().unwrap();
+    let opts = CacheBuildOptions {
+        max_messages: Some(1),
+        max_sessions: Some(1),
+        page_size: 1,
+    };
+    {
+        let db = NtDatabase::open(&db_path, None).unwrap();
+        let b = cache.sync_db(&db, &opts).unwrap();
+        assert!(b.truncated);
+        assert_eq!(cache.stats().unwrap().incomplete_sessions, 1);
+    }
+    // 未完成期间主库新增消息
+    append_alice_msgs(&db_path, 20_000, 3, |id| format!("latecomer {id}"));
+    {
+        // 再截断一轮，然后完整同步
+        let db = NtDatabase::open(&db_path, None).unwrap();
+        cache.sync_db(&db, &opts).unwrap();
+    }
+    append_alice_msgs(&db_path, 20_003, 2, |id| format!("latecomer {id}"));
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+    let st = cache.stats().unwrap();
+    assert_eq!(st.incomplete_sessions, 0);
+    assert_eq!(st.messages, main_db_count(&db_path), "stats={st:?}");
+    let mut ids = cache
+        .search("latecomer", &CacheSearchFilter::default(), 50)
+        .unwrap()
+        .iter()
+        .map(|m| m.msg_id)
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, (20_000..20_005).collect::<Vec<_>>());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_cache_removes_deleted_recent_message() {
+    let dir = temp_dir("cache-delete");
+    let db_path = build_small_db(&dir);
+    let mut cache = SearchCache::open_in_memory().unwrap();
+    {
+        let db = NtDatabase::open(&db_path, None).unwrap();
+        cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+    }
+    assert_eq!(
+        cache
+            .search("hello alice", &CacheSearchFilter::default(), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    // 主库删除最近窗口内的消息 1（撤回/删除）
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let n = conn
+            .execute("DELETE FROM c2c_msg_table WHERE [40001]=1", [])
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+    let db = NtDatabase::open(&db_path, None).unwrap();
+    let b = cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+    assert_eq!(b.messages_removed, 1, "b={b:?}");
+    assert_eq!(b.messages_added, 0);
+    assert_eq!(cache.stats().unwrap().messages, main_db_count(&db_path));
+    // FTS 与 LIKE 路径都不应再命中
+    assert!(cache
+        .search("hello alice", &CacheSearchFilter::default(), 10)
+        .unwrap()
+        .is_empty());
+    assert!(cache
+        .search("hello", &CacheSearchFilter::default(), 10)
+        .unwrap()
+        .iter()
+        .all(|m| m.msg_id != 1));
+    // 再同步不重复计数
+    let b = cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+    assert_eq!(b.messages_removed, 0);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn export_fixture_message(
+    segments: Vec<Segment>,
+) -> (qq_core::model::Session, qq_core::model::Message) {
+    use qq_core::model::{Message, Session, SessionId};
+    let sid = SessionId {
+        table: "c2c_msg_table".into(),
+        chat_id: 10,
+        peer_uid: "u_alice".into(),
+        peer_qq: 1001,
+    };
+    let session = Session {
+        id: sid.clone(),
+        kind: SessionKind::C2c,
+        title: "导出测试".into(),
+        last_msg_time: 1_700_000_000,
+        last_msg_id: 1,
+        msg_count: 1,
+        damaged: false,
+    };
+    let msg = Message {
+        msg_id: 1,
+        seq: 1,
+        session: sid,
+        time: 1_700_000_000,
+        date_bucket: 0,
+        sender_uid: "u_alice".into(),
+        sender_qq: 1001,
+        sender_name: "Alice".into(),
+        sender_card: String::new(),
+        is_self: false,
+        outer_type: 2,
+        chat_type: 1,
+        segments,
+    };
+    (session, msg)
+}
+
+#[test]
+fn export_html_and_mhtml_end_to_end_reject_path_escape() {
+    use qq_core::export::{base64_encode, export_html_file, export_mhtml_file};
+    use qq_core::media::{apply_media_index, MediaIndex};
+
+    let dir = temp_dir("export");
+    let nt_data = dir.join("nt_data");
+    let pic_dir = nt_data.join("Pic").join("2024-01").join("Ori");
+    std::fs::create_dir_all(&pic_dir).unwrap();
+    // nt_data 内的合法图片（宽 640 -> 显示按比例缩放到 320x240）
+    let inside_bytes = b"\x89PNG\r\n\x1a\ninside-image-payload".to_vec();
+    std::fs::write(pic_dir.join("good.png"), &inside_bytes).unwrap();
+    // nt_data 之外的“敏感”文件，带 PNG magic 以确保仅靠路径约束拦截
+    let secret_bytes = b"\x89PNG\r\n\x1a\nTOP-SECRET-OUTSIDE".to_vec();
+    let secret = dir.join("secret_outside.png");
+    std::fs::write(&secret, &secret_bytes).unwrap();
+
+    let img = |raw: String, name: &str, w: i64, h: i64| Segment::Image {
+        md5: String::new(),
+        file_name: name.into(),
+        local_path: None,
+        raw_local_path: Some(raw),
+        size: 0,
+        width: w,
+        height: h,
+    };
+    let (session, mut msg) = export_fixture_message(vec![
+        Segment::Text {
+            text: "导出 <b>正文</b>".into(),
+            at_qq: None,
+            at_uid: None,
+        },
+        img(
+            r"C:\Users\x\Documents\Tencent Files\1\nt_data\Pic\2024-01\Ori\good.png".into(),
+            "good.png",
+            640,
+            480,
+        ),
+        // ../ 穿越到 nt_data 之外
+        img(
+            r"C:\Users\x\Documents\Tencent Files\1\nt_data\..\secret_outside.png".into(),
+            "a.png",
+            0,
+            0,
+        ),
+        img("nt_data/Pic/../../secret_outside.png".into(), "b.png", 0, 0),
+        // 本机绝对路径但不在 nt_data 内
+        img(secret.to_string_lossy().to_string(), "c.png", 0, 0),
+    ]);
+    let idx = MediaIndex::build(&nt_data);
+    apply_media_index(&mut msg, &idx);
+    let resolved: Vec<Option<String>> = msg
+        .segments
+        .iter()
+        .filter_map(|s| match s {
+            Segment::Image { local_path, .. } => Some(local_path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(resolved[0].is_some(), "合法图片应被解析: {resolved:?}");
+    assert!(
+        resolved[1..].iter().all(|p| p.is_none()),
+        "逃逸路径不得解析: {resolved:?}"
+    );
+
+    // HTML：合法图片以 file:/// 引用并按比例缩放；逃逸文件不被引用
+    let html_path = dir.join("out.html");
+    export_html_file(&html_path, &session, &[msg.clone()]).unwrap();
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("导出 &lt;b&gt;正文&lt;/b&gt;"));
+    assert!(html.contains("good.png\""));
+    assert!(html.contains("width=\"320\" height=\"240\""));
+    assert!(!html.contains("secret_outside"));
+    assert_eq!(html.matches("<img ").count(), 1);
+
+    // MHTML：仅合法图片被内嵌，Content-ID 与 cid: 引用一致
+    let mhtml_path = dir.join("out.mhtml");
+    export_mhtml_file(&mhtml_path, &session, &[msg]).unwrap();
+    let mhtml = std::fs::read_to_string(&mhtml_path).unwrap();
+    assert!(mhtml.starts_with("MIME-Version: 1.0\r\n"));
+    assert_eq!(mhtml.matches("Content-ID: <img0>\r\n").count(), 1);
+    assert!(!mhtml.contains("Content-ID: <img1>"));
+    assert!(mhtml.contains(&base64_encode(&inside_bytes)));
+    assert!(!mhtml.contains(&base64_encode(&secret_bytes)));
+    assert!(mhtml.lines().all(|l| l.len() <= 998));
+    assert!(mhtml.trim_end().ends_with("--"));
+    // 解出 HTML 正文，确认引用 cid:img0
+    let body_start = mhtml.find("index.html\r\n\r\n").unwrap() + "index.html\r\n\r\n".len();
+    let body_b64: String = mhtml[body_start..]
+        .lines()
+        .take_while(|l| !l.is_empty())
+        .collect();
+    assert!(body_b64.len() > 100);
+    let html_in_mhtml = decode_b64(&body_b64);
+    let html_in_mhtml = String::from_utf8(html_in_mhtml).unwrap();
+    assert!(html_in_mhtml.contains("src=\"cid:img0\""));
+    assert!(!html_in_mhtml.contains("secret_outside"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 测试用的极简 base64 解码（仅标准字母表）。
+fn decode_b64(s: &str) -> Vec<u8> {
+    let val = |c: u8| -> u32 {
+        match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a' + 26) as u32,
+            b'0'..=b'9' => (c - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        }
+    };
+    let bytes: Vec<u8> = s.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        let n = chunk.iter().fold(0u32, |acc, &c| (acc << 6) | val(c));
+        let n = n << (6 * (4 - chunk.len() as u32));
+        let full = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+        out.extend_from_slice(&full[..3 - pad.min(2)]);
+    }
+    out
 }

@@ -112,9 +112,16 @@ fn extract_md5_any(fields: &[Field], nums: &[u32]) -> String {
     }
     String::new()
 }
+/// 是否含 \t \n \r 以外的 ASCII 控制字符（< 0x20）——这类字节更可能是嵌套 protobuf。
+fn has_control_bytes(b: &[u8]) -> bool {
+    b.iter()
+        .any(|&c| c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r'))
+}
 fn string_from_bytes(b: &[u8], depth: usize) -> String {
-    if let Ok(s) = std::str::from_utf8(b) {
-        if !s.contains('\0') && !s.is_empty() {
+    let utf8 = std::str::from_utf8(b).ok();
+    // 纯文本（无控制字符）直接返回；含控制字符时优先尝试按 protobuf 递归解析
+    if let Some(s) = utf8 {
+        if !s.is_empty() && !has_control_bytes(b) {
             return s.to_string();
         }
     }
@@ -136,6 +143,12 @@ fn string_from_bytes(b: &[u8], depth: usize) -> String {
                     }
                 }
             }
+        }
+    }
+    // protobuf 解析无果：合法 UTF-8 且无 NUL 时仍按原文返回（兼容含控制字符的纯文本）
+    if let Some(s) = utf8 {
+        if !s.contains('\0') && !s.is_empty() {
+            return s.to_string();
         }
     }
     String::from_utf8_lossy(b).trim_matches('\0').to_string()
@@ -172,10 +185,46 @@ fn json_value(s: &str, key: &str) -> Option<String> {
     while let Some(c) = chars.next() {
         match c {
             '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                'b' => out.push('\u{8}'),
+                'f' => out.push('\u{c}'),
+                'u' => {
+                    let cp = json_hex4(&mut chars)?;
+                    if (0xD800..0xDC00).contains(&cp) {
+                        // 代理对：期望紧跟 \uDCxx
+                        let mut look = chars.clone();
+                        if look.next() == Some('\\') && look.next() == Some('u') {
+                            if let Some(lo) = json_hex4(&mut look) {
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    chars = look;
+                                    let c = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                    out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                                    continue;
+                                }
+                            }
+                        }
+                        out.push('\u{FFFD}');
+                    } else {
+                        out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    }
+                }
+                // \" \\ \/ 及其它未知转义：保留转义后的字符本身
+                other => out.push(other),
+            },
             _ => out.push(c),
         }
     }
     None
+}
+fn json_hex4(chars: &mut std::str::Chars<'_>) -> Option<u32> {
+    let mut v = 0u32;
+    for _ in 0..4 {
+        v = v * 16 + chars.next()?.to_digit(16)?;
+    }
+    Some(v)
 }
 fn xml_to_text(xml: &str) -> String {
     let mut out = String::new();
@@ -337,7 +386,14 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
     if depth > MAX_DEPTH {
         return None;
     }
-    let content_type = first_varint(fields, 45002)? as i32;
+    let raw_type = first_varint(fields, 45002)?;
+    // 超出 i32 的类型值不截断（截断后可能误命中已知类型），直接当 Unknown
+    let Ok(content_type) = i32::try_from(raw_type) else {
+        return Some(Segment::Unknown {
+            content_type: raw_type,
+            raw_len: fields.iter().map(|f| f.bytes.len()).sum(),
+        });
+    };
     let seg = match content_type {
         1 => {
             let text = extract_string(fields, 45101);
@@ -391,7 +447,9 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
         4 => {
             let raw_path = extract_string_any(fields, &[45812, 45403]);
             let _ = raw_path;
-            let duration_ms = flex_i64(fields, 45906).filter(|v| *v > 0).map(|s| s * 1000);
+            let duration_ms = flex_i64(fields, 45906)
+                .filter(|v| *v > 0)
+                .and_then(|s| s.checked_mul(1000));
             Segment::Voice {
                 md5: extract_md5_any(fields, &[45406, 45503]),
                 file_name: extract_string_any(fields, &[45402, 45403]),
@@ -515,7 +573,7 @@ mod tests {
         out
     }
     fn field_varint(num: u32, v: u64) -> Vec<u8> {
-        let mut out = varint(((num as u64) << 3) | 0);
+        let mut out = varint((num as u64) << 3);
         out.extend(varint(v));
         out
     }
@@ -640,6 +698,63 @@ mod tests {
     #[test]
     fn malformed_blob_is_error() {
         assert!(parse_msg_body(&[0x80, 0x80]).is_err());
+    }
+
+    #[test]
+    fn huge_content_type_is_unknown_not_truncated() {
+        // 2^32 + 1 截断为 i32 会变成 1（Text），应当保持为 Unknown
+        let raw = (1u64 << 32) + 1;
+        let mut c = field_varint(45002, raw);
+        c.extend(field_bytes(45101, b"x"));
+        let segs = parse_msg_body(&body(&[c])).unwrap();
+        assert!(matches!(
+            &segs[0],
+            Segment::Unknown { content_type, .. } if *content_type == raw as i64
+        ));
+    }
+
+    #[test]
+    fn voice_duration_overflow_is_none() {
+        let c = content(4, &[field_varint(45906, i64::MAX as u64)]);
+        let segs = parse_msg_body(&body(&[c])).unwrap();
+        assert!(matches!(
+            &segs[0],
+            Segment::Voice {
+                duration_ms: None,
+                ..
+            }
+        ));
+        let c = content(4, &[field_varint(45906, 3)]);
+        let segs = parse_msg_body(&body(&[c])).unwrap();
+        assert!(matches!(
+            &segs[0],
+            Segment::Voice {
+                duration_ms: Some(3000),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn json_value_handles_escapes() {
+        let j = r#"{"text":"他说 \"你好\" \\ ok\n\u4e2d\ud83d\ude00"}"#;
+        assert_eq!(
+            json_value(j, "text").as_deref(),
+            Some("他说 \"你好\" \\ ok\n中\u{1F600}")
+        );
+        assert_eq!(json_value(r#"{"a":"x"#, "a"), None);
+    }
+
+    #[test]
+    fn string_with_control_bytes_prefers_protobuf() {
+        // 外层是合法 UTF-8 但含 0x05 长度字节：应解析出内层字符串
+        let inner = field_bytes(1, b"hello");
+        assert!(std::str::from_utf8(&inner).is_ok());
+        assert_eq!(string_from_bytes(&inner, 0), "hello");
+        // 普通文本（含换行/制表符）保持原样
+        assert_eq!(string_from_bytes(b"a\tb\nc", 0), "a\tb\nc");
+        // 含控制字符但不是 protobuf 的文本，回退为原文
+        assert_eq!(string_from_bytes(b"\x01\x01", 0), "\u{1}\u{1}");
     }
 
     #[test]

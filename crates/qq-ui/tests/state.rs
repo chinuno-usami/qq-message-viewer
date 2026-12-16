@@ -7,7 +7,29 @@ use qq_core::search_cache::{CacheBuildOptions, CacheSearchFilter};
 use qq_ui::UiState;
 use rusqlite::Connection;
 
-fn temp_dir(tag: &str) -> PathBuf {
+/// 临时目录守卫：离开作用域（包括 panic 展开）时自动删除目录。
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(tag: &str) -> TempDir {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -19,7 +41,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         nanos
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
 }
 fn varint(mut v: u64) -> Vec<u8> {
     let mut out = Vec::new();
@@ -37,7 +59,7 @@ fn varint(mut v: u64) -> Vec<u8> {
     out
 }
 fn f_varint(num: u32, v: u64) -> Vec<u8> {
-    let mut o = varint(((num as u64) << 3) | 0);
+    let mut o = varint((num as u64) << 3);
     o.extend(varint(v));
     o
 }
@@ -116,7 +138,7 @@ CREATE INDEX c2c_msg_table_idx40027_40050 ON c2c_msg_table([40027],[40050]);
 #[test]
 fn state_paging_search_and_export() {
     let dir = temp_dir("state");
-    let path = build_db(&dir);
+    let path = build_db(dir.path());
     let mut state = UiState::open(&path, None, None).unwrap();
     assert_eq!(state.all_sessions.len(), 2);
     assert_eq!(state.sessions.len(), 2);
@@ -211,14 +233,12 @@ fn state_paging_search_and_export() {
     );
     state.clear_cache_results();
     assert!(state.cache_results.is_empty());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn jump_to_exact_message_and_from_cache() {
     let dir = temp_dir("jump-exact");
-    let path = build_db(&dir);
+    let path = build_db(dir.path());
     let mut state = UiState::open(&path, None, None).unwrap();
     state.page_size = 2;
 
@@ -257,14 +277,12 @@ fn jump_to_exact_message_and_from_cache() {
         .unwrap();
     assert_eq!(state.selected.as_ref().unwrap().id.chat_id, 11);
     assert_eq!(state.messages[ix].msg_id, 10);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn hot_wal_can_be_explicitly_ignored() {
     let dir = temp_dir("hot-wal");
-    let path = build_db(&dir);
+    let path = build_db(dir.path());
     let wal = PathBuf::from(format!("{}-wal", path.display()));
     std::fs::write(&wal, b"fake-wal-bytes").unwrap();
 
@@ -272,7 +290,6 @@ fn hot_wal_can_be_explicitly_ignored() {
     let state = UiState::open_with_options(&path, None, None, true).unwrap();
     assert_eq!(state.all_sessions.len(), 2);
     assert!(state.db.as_ref().unwrap().hot_wal.is_some());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn synthetic_page(ids: std::ops::Range<i64>, has_more: bool) -> qq_core::nt_db::MessagePage {
@@ -351,4 +368,128 @@ fn loaded_messages_are_windowed() {
     assert_eq!(st.messages.len(), MAX_LOADED_MESSAGES);
     assert!(st.has_more_older);
     assert_eq!(st.messages.last().unwrap().msg_id, lo - 1);
+}
+
+fn synthetic_session(chat_id: i64) -> qq_core::model::Session {
+    qq_core::model::Session {
+        id: qq_core::model::SessionId {
+            table: "c2c_msg_table".into(),
+            chat_id,
+            peer_uid: "u".into(),
+            peer_qq: 1,
+        },
+        kind: SessionKind::C2c,
+        title: "t".into(),
+        last_msg_time: 0,
+        last_msg_id: 0,
+        msg_count: 0,
+        damaged: false,
+    }
+}
+
+#[test]
+fn duplicate_or_empty_pages_stop_paging() {
+    let mut st = UiState::new();
+    st.apply_selected_page(synthetic_session(1), synthetic_page(100..110, true));
+    assert!(st.has_more_older);
+    // 整页重复：has_more 仍为 true 也必须停止，避免无限重复加载
+    assert_eq!(st.apply_older_page(synthetic_page(100..110, true)), 10);
+    assert!(!st.has_more_older);
+    assert_eq!(st.messages.len(), 10);
+    assert!(st.older_cursor().is_none());
+
+    // 空页同样停止
+    st.has_more_older = true;
+    st.apply_older_page(synthetic_page(0..0, true));
+    assert!(!st.has_more_older);
+
+    // 向新方向：整页重复也停止
+    st.has_more_newer = true;
+    st.apply_newer_page(synthetic_page(105..110, true));
+    assert!(!st.has_more_newer);
+    assert!(st.newer_cursor().is_none());
+}
+
+#[test]
+fn stale_pages_for_other_session_are_dropped() {
+    let mut st = UiState::new();
+    let a = synthetic_session(1);
+    let b = synthetic_session(2);
+    st.apply_selected_page(a.clone(), synthetic_page(100..110, true));
+
+    // 来自其他会话的迟到结果被丢弃，当前消息不变
+    assert_eq!(
+        st.apply_older_page_for(&b, synthetic_page(90..100, true)),
+        None
+    );
+    assert_eq!(
+        st.apply_newer_page_for(&b, synthetic_page(110..120, true)),
+        None
+    );
+    assert!(!st.apply_time_jump_for(&b, 5, synthetic_page(0..10, false), false));
+    let target = qq_ui::state::JumpTarget::Message(synthetic_page(0..10, false), false);
+    assert_eq!(st.apply_jump_for(&b, 3, 3, target), None);
+    assert_eq!(st.messages.first().unwrap().msg_id, 100);
+    assert_eq!(st.messages.len(), 10);
+
+    // 属于当前会话的结果正常应用
+    assert_eq!(
+        st.apply_older_page_for(&a, synthetic_page(90..100, true)),
+        Some(10)
+    );
+    assert_eq!(st.messages.first().unwrap().msg_id, 90);
+    assert!(st.apply_time_jump_for(&a, 5, synthetic_page(0..10, false), true));
+    assert_eq!(st.messages.first().unwrap().msg_id, 0);
+    let target = qq_ui::state::JumpTarget::Message(synthetic_page(0..10, false), false);
+    assert_eq!(st.apply_jump_for(&a, 3, 3, target), Some(3));
+}
+
+#[test]
+fn empty_jump_has_sensible_status() {
+    let mut st = UiState::new();
+    st.apply_selected_page(synthetic_session(1), synthetic_page(0..0, false));
+    let target = qq_ui::state::JumpTarget::Message(synthetic_page(0..0, false), false);
+    assert_eq!(st.apply_jump(42, 0, target), 0);
+    assert!(!st.status.contains("共 0 条"), "{}", st.status);
+    assert!(!st.status.contains("第 1 条"), "{}", st.status);
+
+    let target = qq_ui::state::JumpTarget::Time(synthetic_page(0..0, false), false);
+    st.apply_jump(42, 0, target);
+    assert!(!st.status.contains("第 1 条"), "{}", st.status);
+
+    st.loading = true;
+    st.apply_time_jump(0, synthetic_page(0..0, false), false);
+    assert!(!st.loading);
+    assert!(st.status.contains("没有消息"), "{}", st.status);
+}
+
+#[test]
+fn success_clears_previous_error_and_removed_session_clears_search() {
+    let dir = temp_dir("record");
+    let path = build_db(dir.path());
+    let mut state = UiState::open(&path, None, None).unwrap();
+    state.error = Some("旧错误".into());
+    state.load_older().unwrap();
+    assert!(state.error.is_none());
+
+    // 选中会话已不在库中时（模拟会话被移除），刷新后搜索结果一并清空
+    state.search_current("hello", 10).unwrap();
+    assert!(!state.search_results.is_empty());
+    state.selected = Some(synthetic_session(999));
+    state.refresh_sessions().unwrap();
+    assert!(state.selected.is_none());
+    assert!(state.messages.is_empty());
+    assert!(state.search_results.is_empty());
+}
+
+#[test]
+fn temp_dir_guard_removes_on_panic() {
+    let dir = temp_dir("guard");
+    let p = dir.path().to_path_buf();
+    let r = std::panic::catch_unwind(move || {
+        let _d = dir;
+        panic!("boom");
+    });
+    assert!(r.is_err());
+    assert!(!p.exists());
 }

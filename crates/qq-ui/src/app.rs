@@ -29,7 +29,7 @@ use qq_core::aux_db::AuxData;
 use qq_core::error::{CoreError, CoreResult};
 use qq_core::key_provider::Passphrase;
 use qq_core::media::MediaIndex;
-use qq_core::model::{message_plain_text, Message, Segment, SessionKind};
+use qq_core::model::{message_plain_text, Message, Segment, Session, SessionKind};
 use qq_core::nt_db::{NtDatabase, SearchFilter};
 use qq_core::nt_sqlcipher::is_plain_sqlite;
 use qq_core::search_cache::{CacheBuildOptions, CacheBuildStats, CacheSearchFilter, SearchCache};
@@ -218,12 +218,125 @@ fn kind_label(kind: SessionKind) -> &'static str {
     }
 }
 
-fn cache_path_for(db_path: &Path) -> PathBuf {
+/// 旧版默认缓存位置（数据库同目录）；仅在应用缓存目录不可用时回退使用。
+fn legacy_cache_path_for(db_path: &Path) -> PathBuf {
     db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .join("viewer-cache.sqlite")
+}
+
+/// 应用自身的缓存根目录（只用 std::env，不引入额外依赖）。
+fn app_cache_root() -> Option<PathBuf> {
+    let non_empty = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(target_os = "windows") {
+        non_empty("LOCALAPPDATA").map(|p| p.join("qq-message-viewer").join("cache"))
+    } else if cfg!(target_os = "macos") {
+        non_empty("HOME").map(|p| p.join("Library/Caches/qq-message-viewer"))
+    } else {
+        non_empty("XDG_CACHE_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| non_empty("HOME").map(|h| h.join(".cache")))
+            .map(|p| p.join("qq-message-viewer"))
+    }
+}
+
+/// 搜索缓存路径：默认放在应用缓存目录，文件名取数据库绝对路径 SHA-256 的前 16 位十六进制；
+/// 目录不可用/创建失败时回退到数据库同目录。会做文件系统操作，应在后台线程调用。
+///
+/// 注意：缓存中保存的是解密后的明文消息内容。
+fn cache_path_for(db_path: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let Some(root) = app_cache_root() else {
+        return legacy_cache_path_for(db_path);
+    };
+    if std::fs::create_dir_all(&root).is_err() {
+        return legacy_cache_path_for(db_path);
+    }
+    let abs = std::fs::canonicalize(db_path).unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|d| d.join(db_path))
+            .unwrap_or_else(|_| db_path.to_path_buf())
+    });
+    let digest = Sha256::digest(abs.as_os_str().as_encoded_bytes());
+    let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    root.join(format!("{name}.sqlite"))
+}
+
+/// 定位已有搜索缓存：优先新位置，其次兼容旧版同目录位置。返回 (缓存路径, 是否已存在)。
+fn locate_cache(db_path: &Path) -> (PathBuf, bool) {
+    let new_path = cache_path_for(db_path);
+    if new_path.is_file() {
+        return (new_path, true);
+    }
+    let legacy = legacy_cache_path_for(db_path);
+    if legacy.is_file() {
+        return (legacy, true);
+    }
+    (new_path, false)
+}
+
+/// 打开数据库的请求（所有文件系统探测都在后台线程完成）。
+struct OpenRequest {
+    path: PathBuf,
+    key_text: Option<String>,
+    key_file: Option<PathBuf>,
+    nt_data: Option<PathBuf>,
+    /// 未显式指定 nt_data 时是否根据数据库位置推断
+    infer_nt_data: bool,
+}
+
+/// 后台预检结果：决定直接打开还是弹出密钥窗口。
+enum OpenPrep {
+    Open(Option<Passphrase>),
+    NeedKey(Option<String>),
+}
+
+/// 后台打开数据库成功后的结果（含可选的已有搜索缓存）。
+struct OpenOutcome {
+    state: UiState,
+    cache_path: PathBuf,
+}
+
+/// 打开会话列表后缓存的汇总统计，避免每帧遍历全部会话。
+#[derive(Clone, Copy, Default)]
+struct SessionStats {
+    total_msgs: i64,
+    damaged: usize,
+}
+
+impl SessionStats {
+    fn compute(state: &UiState) -> Self {
+        Self {
+            total_msgs: state.all_sessions.iter().map(|s| s.msg_count.max(0)).sum(),
+            damaged: state.all_sessions.iter().filter(|s| s.damaged).count(),
+        }
+    }
+}
+
+fn read_key_candidates(path: &Path) -> Option<String> {
+    // 与 CLI 一致：优先尝试数据库同目录 / 当前目录的 .ntqq_key
+    let mut candidates = Vec::new();
+    if let Some(dir) = path.parent() {
+        candidates.push(dir.join(".ntqq_key"));
+    }
+    candidates.push(PathBuf::from(".ntqq_key"));
+    for c in candidates {
+        if c.is_file() {
+            if let Ok(s) = std::fs::read_to_string(&c) {
+                let trimmed = s.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn infer_nt_data(db_path: &Path) -> Option<PathBuf> {
@@ -279,6 +392,7 @@ struct DetailOverlay {
 /// 消息高度估算缓存键：消息列表边界/长度、媒体显示开关与媒体定位版本任一变化即重算。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SizeCacheKey {
+    session_hash: u64,
     len: usize,
     first_id: i64,
     last_id: i64,
@@ -424,7 +538,7 @@ fn wrapped_line_count(text: &str, chars_per_line: usize) -> usize {
     let cpl = chars_per_line.max(1);
     let mut lines = 0usize;
     for line in text.split('\n') {
-        lines += (line.chars().count().max(1) + cpl - 1) / cpl;
+        lines += line.chars().count().max(1).div_ceil(cpl);
     }
     lines.max(1)
 }
@@ -700,13 +814,14 @@ pub struct ViewerApp {
     current_db_path: Option<PathBuf>,
     current_nt_data: Option<PathBuf>,
     passphrase: Option<Passphrase>,
+    /// 因未合并 WAL 而暂停的打开请求（路径、密钥、nt_data），供“忽略 WAL 继续”使用
+    pending_open: Option<(PathBuf, Option<Passphrase>, Option<PathBuf>)>,
     pending_key_path: Option<PathBuf>,
     pending_key_nt_data: Option<PathBuf>,
 
     show_key_dialog: bool,
     show_hot_wal_dialog: bool,
     key_dialog_error: Option<String>,
-    confirm_key_requested: bool,
     remember_key: bool,
     /// 用户在本次密钥窗口中是否主动切换过“记住密钥”（只有主动取消勾选才删除已存密钥）
     remember_key_touched: bool,
@@ -716,7 +831,15 @@ pub struct ViewerApp {
     loading_text: Option<String>,
     cache_syncing: bool,
     cache_path: Option<PathBuf>,
+    /// 当前 cache_path 处是否已有可搜索的缓存（打开/同步成功后为 true）
+    cache_available: bool,
     exporting: bool,
+    /// 打开会话列表时缓存的汇总统计
+    session_stats: SessionStats,
+    /// 媒体目录索引代际
+    media_seq: u64,
+    /// 密钥提取任务代际
+    extract_seq: u64,
     /// 每次打开数据库递增；后台任务回调据此丢弃来自旧库的结果
     open_seq: u64,
     /// 消息高度估算缓存（避免每帧全量重算）
@@ -782,11 +905,13 @@ impl ViewerApp {
                 }
             },
         ));
-        subscriptions.push(cx.subscribe(
+        subscriptions.push(cx.subscribe_in(
             &key_input,
-            |this: &mut Self, _, event: &InputEvent, cx| {
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.confirm_key_requested = true;
+                    // 在事件回调中处理（而不是在 render 中改状态/启动任务）
+                    this.confirm_key(window, cx);
                     cx.notify();
                 }
             },
@@ -803,12 +928,12 @@ impl ViewerApp {
             current_db_path: None,
             current_nt_data: None,
             passphrase: None,
+            pending_open: None,
             pending_key_path: None,
             pending_key_nt_data: None,
             show_key_dialog: false,
             show_hot_wal_dialog: false,
             key_dialog_error: None,
-            confirm_key_requested: false,
             remember_key: false,
             remember_key_touched: false,
             extracting_key: false,
@@ -817,7 +942,11 @@ impl ViewerApp {
             loading_text: None,
             cache_syncing: false,
             cache_path: None,
+            cache_available: false,
             exporting: false,
+            session_stats: SessionStats::default(),
+            media_seq: 0,
+            extract_seq: 0,
             open_seq: 0,
             size_cache: None,
             preview_image: None,
@@ -832,21 +961,20 @@ impl ViewerApp {
         };
 
         if let Some(db) = startup.db.clone() {
-            let mut key_text = startup.key.clone();
-            if key_text.is_none() {
-                if let Some(path) = startup.key_file.as_ref() {
-                    match std::fs::read_to_string(path) {
-                        Ok(text) => key_text = Some(text),
-                        Err(e) => {
-                            app.state.error = Some(format!("读取密钥文件失败: {e}"));
-                        }
-                    }
-                }
-            }
-            let nt_data = startup.nt_data.clone().or_else(|| infer_nt_data(&db));
-            app.open_database(db, key_text, nt_data, window, cx);
+            // 读密钥文件、推断 nt_data 等 IO 均放到后台预检任务中
+            let infer = startup.nt_data.is_none();
+            app.open_database(
+                OpenRequest {
+                    path: db,
+                    key_text: startup.key.clone(),
+                    key_file: startup.key_file.clone(),
+                    nt_data: startup.nt_data.clone(),
+                    infer_nt_data: infer,
+                },
+                window,
+                cx,
+            );
         } else if let Some(dir) = startup.nt_data.clone() {
-            app.current_nt_data = Some(dir.clone());
             app.start_media_dir(dir, cx);
         }
 
@@ -870,82 +998,86 @@ impl ViewerApp {
         self.nav_seq
     }
 
-    fn open_database(
-        &mut self,
-        path: PathBuf,
-        key_text: Option<String>,
-        nt_data: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !path.is_file() {
-            self.state.error = Some(format!("数据库不存在: {}", path.display()));
-            self.state.status = "打开失败".into();
-            cx.notify();
-            return;
-        }
+    /// 打开数据库：文件存在性、明文检测、读取密钥文件/候选 .ntqq_key、已保存密钥、
+    /// nt_data 推断全部在后台完成；主线程只根据预检结果决定直接打开或弹出密钥窗口。
+    fn open_database(&mut self, req: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
         self.state.error = None;
         self.show_hot_wal_dialog = false;
-        self.current_db_path = Some(path.clone());
-        self.current_nt_data = nt_data.clone();
-
-        if is_plain_sqlite(&path) {
-            self.start_open(path, None, nt_data, cx);
-            return;
-        }
-
-        let mut key_string = key_text;
-        if key_string.is_none() {
-            // 与 CLI 一致：优先尝试数据库同目录 / 当前目录的 .ntqq_key
-            let mut candidates = Vec::new();
-            if let Some(dir) = path.parent() {
-                candidates.push(dir.join(".ntqq_key"));
+        self.loading_text = Some("正在检查数据库…".into());
+        // 新一轮打开：使在途的打开/预检结果失效（start_open_with_options 会再次递增）
+        self.open_seq = self.open_seq.wrapping_add(1);
+        let open_seq = self.open_seq;
+        let path = req.path.clone();
+        let task = cx.background_spawn(async move {
+            if !req.path.is_file() {
+                return Err(format!("数据库不存在: {}", req.path.display()));
             }
-            candidates.push(PathBuf::from(".ntqq_key"));
-            for c in candidates {
-                if c.is_file() {
-                    if let Ok(s) = std::fs::read_to_string(&c) {
-                        let trimmed = s.trim().to_string();
-                        if !trimmed.is_empty() {
-                            key_string = Some(trimmed);
-                            break;
+            let nt_data = req.nt_data.clone().or_else(|| {
+                req.infer_nt_data
+                    .then(|| infer_nt_data(&req.path))
+                    .flatten()
+            });
+            if is_plain_sqlite(&req.path) {
+                return Ok((nt_data, OpenPrep::Open(None)));
+            }
+            let mut key_text = req.key_text.clone();
+            if key_text.is_none() {
+                if let Some(kf) = req.key_file.as_ref() {
+                    match std::fs::read_to_string(kf) {
+                        Ok(t) => key_text = Some(t),
+                        Err(e) => {
+                            return Ok((
+                                nt_data,
+                                OpenPrep::NeedKey(Some(format!("读取密钥文件失败: {e}"))),
+                            ))
                         }
                     }
                 }
             }
-        }
-
-        if key_string.is_none() {
-            match key_store::load_saved_key() {
-                Ok(Some(saved)) => {
-                    self.start_open(path, Some(saved), nt_data, cx);
+            if key_text.is_none() {
+                key_text = read_key_candidates(&req.path);
+            }
+            if let Some(mut text) = key_text {
+                let r = Passphrase::from_input(text.trim());
+                zeroize::Zeroize::zeroize(&mut text);
+                return Ok(match r {
+                    Ok(k) => (nt_data, OpenPrep::Open(Some(k))),
+                    Err(e) => (nt_data, OpenPrep::NeedKey(Some(e.to_string()))),
+                });
+            }
+            Ok(match key_store::load_saved_key() {
+                Ok(Some(saved)) => (nt_data, OpenPrep::Open(Some(saved))),
+                Ok(None) => (nt_data, OpenPrep::NeedKey(None)),
+                Err(e) => (
+                    nt_data,
+                    OpenPrep::NeedKey(Some(format!("读取已保存密钥失败: {e}"))),
+                ),
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.open_seq != open_seq {
                     return;
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    self.open_key_dialog(
-                        path,
-                        nt_data,
-                        Some(format!("读取已保存密钥失败: {e}")),
-                        window,
-                        cx,
-                    );
-                    return;
+                view.loading_text = None;
+                match result {
+                    Err(msg) => {
+                        view.state.error = Some(msg);
+                        view.state.status = "打开失败".into();
+                    }
+                    Ok((nt_data, OpenPrep::Open(key))) => view.start_open(path, key, nt_data, cx),
+                    Ok((nt_data, OpenPrep::NeedKey(err))) => {
+                        if let Some(e) = err.as_ref() {
+                            view.state.error = Some(e.clone());
+                        }
+                        view.open_key_dialog(path, nt_data, err, window, cx);
+                    }
                 }
-            }
-        }
-
-        if let Some(text) = key_string {
-            match Passphrase::from_input(&text) {
-                Ok(key) => self.start_open(path, Some(key), nt_data, cx),
-                Err(e) => {
-                    self.state.error = Some(e.to_string());
-                    self.open_key_dialog(path, nt_data, Some(e.to_string()), window, cx);
-                }
-            }
-        } else {
-            self.open_key_dialog(path, nt_data, None, window, cx);
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_key_dialog(
@@ -961,6 +1093,8 @@ impl ViewerApp {
         self.remember_key_touched = false;
         self.key_dialog_error = error;
         self.show_key_dialog = true;
+        // 使在途的密钥提取结果失效（结果只能用于发起它的那次密钥窗口）
+        self.extract_seq = self.extract_seq.wrapping_add(1);
         self.extracting_key = false;
         self.key_input
             .update(cx, |state, cx| state.focus(window, cx));
@@ -977,6 +1111,8 @@ impl ViewerApp {
         self.start_open_with_options(path, key, nt_data, false, cx);
     }
 
+    /// 后台打开数据库。当前库的路径/密钥/缓存等状态只在打开**成功**后才替换：
+    /// 失败时旧库仍保持一致可用（避免旧库 state 搭配新库路径/密钥）。
     fn start_open_with_options(
         &mut self,
         path: PathBuf,
@@ -991,38 +1127,31 @@ impl ViewerApp {
         self.state.error = None;
         self.loading_text = Some("正在打开数据库并构建索引…".into());
         self.state.status = format!("正在打开 {} …", path.display());
-        // 新的打开操作：使所有在途的导航/搜索/同步/打开结果失效，并丢弃旧库状态
+        // 新的打开操作：使在途的打开/媒体索引结果失效
         self.open_seq = self.open_seq.wrapping_add(1);
         let open_seq = self.open_seq;
-        self.nav_seq = self.nav_seq.wrapping_add(1);
-        self.cache_path = None;
-        self.cache_syncing = false;
-        self.size_cache = None;
-        self.current_db_path = Some(path.clone());
-        self.current_nt_data = nt_data.clone();
-        self.passphrase = key.clone();
-        self.ignore_hot_wal = ignore_hot_wal;
-        self.preview_image = None;
-        self.show_search_results = false;
-        self.detail_overlay = None;
-        self.highlight_msg_id = None;
-        self.search_seq = self.search_seq.wrapping_add(1);
-        self.searching = false;
 
-        let key_for_task = key;
-        let nt_data_for_task = nt_data;
+        let key_for_task = key.clone();
+        let nt_data_for_task = nt_data.clone();
         let path_for_task = path.clone();
         let task = cx.background_spawn(async move {
-            UiState::open_with_options(
+            let mut state = UiState::open_with_options(
                 &path_for_task,
                 key_for_task.as_ref(),
                 nt_data_for_task.as_deref(),
                 ignore_hot_wal,
-            )
+            )?;
+            // 已有搜索缓存（新位置优先，兼容旧版同目录位置）也在后台打开，不阻止打开
+            let (cache_path, exists) = locate_cache(&path_for_task);
+            if exists {
+                let _ = state.open_search_cache(&cache_path);
+                state.error = None;
+            }
+            Ok::<_, CoreError>(OpenOutcome { state, cache_path })
         });
 
         cx.spawn(async move |this, cx| {
-            let result: CoreResult<UiState> = task.await;
+            let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 if view.open_seq != open_seq {
                     // 已有更新的打开操作，丢弃旧结果
@@ -1030,15 +1159,29 @@ impl ViewerApp {
                 }
                 view.loading_text = None;
                 match result {
-                    Ok(mut state) => {
-                        // 打开成功：密钥窗口对应的待定路径不再需要
+                    Ok(OpenOutcome { state, cache_path }) => {
+                        // 打开成功：此时才切换到新库，并使旧库的在途导航/搜索/同步结果失效
+                        view.nav_seq = view.nav_seq.wrapping_add(1);
+                        view.search_seq = view.search_seq.wrapping_add(1);
+                        view.media_seq = view.media_seq.wrapping_add(1);
+                        view.searching = false;
+                        view.cache_syncing = false;
+                        view.size_cache = None;
+                        view.preview_image = None;
+                        view.show_search_results = false;
+                        view.detail_overlay = None;
+                        view.highlight_msg_id = None;
+                        view.current_db_path = Some(path.clone());
+                        view.current_nt_data = nt_data.clone();
+                        view.passphrase = key.clone();
+                        view.ignore_hot_wal = ignore_hot_wal;
+                        view.pending_open = None;
+                        view.cache_available = state.search_cache.is_some();
+                        view.cache_path = Some(cache_path);
+                        // 密钥窗口对应的待定路径不再需要
                         view.pending_key_path = None;
                         view.pending_key_nt_data = None;
-                        // 尝试打开同目录已有的搜索缓存（不阻止打开）
-                        let cpath = cache_path_for(&path);
-                        if cpath.is_file() && state.open_search_cache(&cpath).is_ok() {
-                            view.cache_path = Some(cpath);
-                        }
+                        view.session_stats = SessionStats::compute(&state);
                         view.state = state;
                         view.message_scroll.scroll_to_bottom();
                         view.state.status = format!(
@@ -1075,12 +1218,16 @@ impl ViewerApp {
                         view.state.error = Some(e.to_string());
                         view.state.status = "打开失败".into();
                         if is_hot_wal {
+                            // 记住本次待打开参数，供“忽略 WAL 继续打开”使用（不影响当前已打开的库）
+                            view.pending_open = Some((path.clone(), key.clone(), nt_data.clone()));
                             view.show_hot_wal_dialog = true;
                         } else if is_key_error {
                             // 密钥错误总是针对“本次”打开的库，不复用之前的待定路径
                             view.pending_key_path = Some(path.clone());
-                            view.pending_key_nt_data = view.current_nt_data.clone();
+                            view.pending_key_nt_data = nt_data.clone();
                             view.remember_key_touched = false;
+                            view.extract_seq = view.extract_seq.wrapping_add(1);
+                            view.extracting_key = false;
                             view.show_key_dialog = true;
                             view.key_dialog_error = Some(e.to_string());
                         }
@@ -1123,31 +1270,38 @@ impl ViewerApp {
     }
 
     fn start_media_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        if !dir.is_dir() {
-            self.state.error = Some(format!("媒体目录不存在: {}", dir.display()));
-            cx.notify();
-            return;
-        }
-        self.current_nt_data = Some(dir.clone());
         self.loading_text = Some("正在索引媒体目录…".into());
         self.state.error = None;
-        let task = cx.background_spawn(async move { MediaIndex::build(&dir) });
+        // 代际：连续选择目录或期间切换数据库时，只接受最新一次的索引结果
+        self.media_seq = self.media_seq.wrapping_add(1);
+        let media_seq = self.media_seq;
+        let open_seq = self.open_seq;
+        let dir_for_task = dir.clone();
+        let task = cx.background_spawn(async move {
+            // 目录检查同样放在后台，避免网络盘等阻塞界面
+            dir_for_task
+                .is_dir()
+                .then(|| MediaIndex::build(&dir_for_task))
+        });
         cx.spawn(async move |this, cx| {
             let idx = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.media_seq != media_seq || view.open_seq != open_seq {
+                    return;
+                }
                 view.loading_text = None;
-                let count = idx.is_empty();
+                let Some(idx) = idx else {
+                    view.state.error = Some(format!("媒体目录不存在: {}", dir.display()));
+                    cx.notify();
+                    return;
+                };
+                let empty = idx.is_empty();
+                view.current_nt_data = Some(dir.clone());
                 view.state.set_media_index(Some(idx));
-                view.state.status = if count {
+                view.state.status = if empty {
                     "媒体目录中没有找到可索引文件（已保留占位）".into()
                 } else {
-                    format!(
-                        "媒体索引已更新（{}）",
-                        view.current_nt_data
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
-                    )
+                    format!("媒体索引已更新（{}）", dir.display())
                 };
                 cx.notify();
             });
@@ -1156,28 +1310,47 @@ impl ViewerApp {
     }
 
     fn on_open_db(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = rfd::FileDialog::new()
+        // 异步文件对话框：不阻塞 GPUI 事件循环
+        let dialog = rfd::AsyncFileDialog::new()
             .set_title("选择 nt_msg.db（加密或明文均可）")
             .add_filter("QQ 数据库", &["db", "sqlite", "sqlite3"])
             .pick_file();
-        if let Some(path) = picked {
-            let nt_data = self
-                .current_nt_data
-                .clone()
-                .or_else(|| infer_nt_data(&path));
-            self.open_database(path, None, nt_data, window, cx);
-            cx.notify();
-        }
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(handle) = dialog.await else { return };
+            let path = handle.path().to_path_buf();
+            let _ = this.update_in(cx, |view, window, cx| {
+                let nt_data = view.current_nt_data.clone();
+                let infer = nt_data.is_none();
+                view.open_database(
+                    OpenRequest {
+                        path,
+                        key_text: None,
+                        key_file: None,
+                        nt_data,
+                        infer_nt_data: infer,
+                    },
+                    window,
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_media_dir(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let picked = rfd::FileDialog::new()
+        let dialog = rfd::AsyncFileDialog::new()
             .set_title("选择 QQ 的 nt_data 目录")
             .pick_folder();
-        if let Some(dir) = picked {
-            self.start_media_dir(dir, cx);
-            cx.notify();
-        }
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = dialog.await else { return };
+            let dir = handle.path().to_path_buf();
+            let _ = this.update(cx, |view, cx| {
+                view.start_media_dir(dir, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_toggle_media(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1192,29 +1365,40 @@ impl ViewerApp {
     }
 
     fn on_key_file_pick(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = rfd::FileDialog::new()
+        let dialog = rfd::AsyncFileDialog::new()
             .set_title("选择 .ntqq_key 文件")
             .pick_file();
-        if let Some(path) = picked {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let text = text.trim().to_string();
-                    self.key_input
-                        .update(cx, |state, cx| state.set_value(text, window, cx));
-                    self.key_input
-                        .update(cx, |state, cx| state.focus(window, cx));
-                    self.key_dialog_error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(handle) = dialog.await else { return };
+            let path = handle.path().to_path_buf();
+            // 读取放在后台线程
+            let read = cx
+                .background_spawn(async move { std::fs::read_to_string(&path) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match read {
+                    Ok(mut text) => {
+                        let trimmed = text.trim().to_string();
+                        zeroize::Zeroize::zeroize(&mut text);
+                        view.key_input
+                            .update(cx, |state, cx| state.set_value(trimmed, window, cx));
+                        view.key_input
+                            .update(cx, |state, cx| state.focus(window, cx));
+                        view.key_dialog_error = None;
+                    }
+                    Err(e) => {
+                        view.key_dialog_error = Some(format!("读取密钥文件失败: {e}"));
+                    }
                 }
-                Err(e) => {
-                    self.key_dialog_error = Some(format!("读取密钥文件失败: {e}"));
-                }
-            }
-            cx.notify();
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_hot_wal_cancel(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.show_hot_wal_dialog = false;
+        self.pending_open = None;
         self.state.error = None;
         self.state.status = "已取消打开".into();
         cx.notify();
@@ -1222,19 +1406,19 @@ impl ViewerApp {
 
     fn on_hot_wal_ignore(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.show_hot_wal_dialog = false;
-        let Some(path) = self.current_db_path.clone() else {
+        let Some((path, key, nt_data)) = self.pending_open.take() else {
             self.state.error = Some("没有待打开的数据库".into());
             cx.notify();
             return;
         };
-        let key = self.passphrase.clone();
-        let nt_data = self.current_nt_data.clone();
         self.start_open_with_options(path, key, nt_data, true, cx);
         cx.notify();
     }
 
     fn on_key_cancel(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.show_key_dialog = false;
+        // 取消后丢弃在途的密钥提取结果
+        self.extract_seq = self.extract_seq.wrapping_add(1);
         self.extracting_key = false;
         self.key_dialog_error = None;
         self.save_key_on_success = false;
@@ -1259,23 +1443,26 @@ impl ViewerApp {
         self.extracting_key = true;
         self.key_dialog_error = None;
         self.state.status = "正在只读扫描 QQ 进程内存…".into();
+        self.extract_seq = self.extract_seq.wrapping_add(1);
+        let extract_seq = self.extract_seq;
+        let path_for_task = path.clone();
         let task =
-            cx.background_spawn(async move { memory_key::extract_key_from_qq_process(&path) });
+            cx.background_spawn(
+                async move { memory_key::extract_key_from_qq_process(&path_for_task) },
+            );
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
-                view.extracting_key = false;
-                if !view.show_key_dialog {
-                    cx.notify();
+                // 只接受最新一次、且仍针对同一待打开库的提取结果
+                if view.extract_seq != extract_seq
+                    || !view.show_key_dialog
+                    || view.pending_key_path.as_deref() != Some(path.as_path())
+                {
                     return;
                 }
+                view.extracting_key = false;
                 match result {
                     Ok(key) => {
-                        let Some(path) = view.pending_key_path.clone() else {
-                            view.key_dialog_error = Some("没有待打开的数据库".into());
-                            cx.notify();
-                            return;
-                        };
                         let nt_data = view.pending_key_nt_data.clone();
                         view.save_key_on_success = view.remember_key && key_store::is_supported();
                         view.start_open(path, Some(key), nt_data, cx);
@@ -1387,18 +1574,13 @@ impl ViewerApp {
             cx.notify();
             return;
         }
-        let cache_path = self.cache_path.clone().or_else(|| {
-            self.current_db_path
-                .as_ref()
-                .map(|p| cache_path_for(p))
-                .filter(|p| p.is_file())
-        });
+        // 缓存路径在打开数据库时（后台）已确定；未同步过则提示先同步
+        let cache_path = self.cache_path.clone().filter(|_| self.cache_available);
         let Some(cache_path) = cache_path else {
             self.state.error = Some("尚未同步搜索缓存，请先点击“同步缓存”".into());
             cx.notify();
             return;
         };
-        self.cache_path = Some(cache_path.clone());
         let (sender_uid, sender_qq) = self.sender_filter_values(cx);
         let filter = CacheSearchFilter {
             sender_uid,
@@ -1477,6 +1659,7 @@ impl ViewerApp {
         self.state.error = None;
         let limit = self.state.page_size;
         let seq = self.next_nav_seq();
+        let target_session = session.clone();
         let task = cx.background_spawn(async move {
             let db = bg.open()?;
             UiState::fetch_time_page(&db, &session, ts, limit)
@@ -1489,7 +1672,13 @@ impl ViewerApp {
                 }
                 match result {
                     Ok((page, has_newer)) => {
-                        view.state.apply_time_jump(ts, page, has_newer);
+                        // 迟到结果若已不属于当前会话则丢弃
+                        if !view
+                            .state
+                            .apply_time_jump_for(&target_session, ts, page, has_newer)
+                        {
+                            return;
+                        }
                         if !view.state.messages.is_empty() {
                             let ix = view
                                 .state
@@ -1526,6 +1715,7 @@ impl ViewerApp {
         };
         let limit = self.state.page_size;
         let seq = self.next_nav_seq();
+        let target_session = session.clone();
         let task = cx.background_spawn(async move {
             let db = bg.open()?;
             db.before(&session, &cursor, limit)
@@ -1539,7 +1729,8 @@ impl ViewerApp {
                 match result {
                     Ok(page) => {
                         view.state.error = None;
-                        if view.state.apply_older_page(page) > 0 {
+                        let added = view.state.apply_older_page_for(&target_session, page);
+                        if added.unwrap_or(0) > 0 {
                             view.message_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                     }
@@ -1565,6 +1756,7 @@ impl ViewerApp {
         };
         let limit = self.state.page_size;
         let seq = self.next_nav_seq();
+        let target_session = session.clone();
         let task = cx.background_spawn(async move {
             let db = bg.open()?;
             db.after(&session, &cursor, limit)
@@ -1578,7 +1770,8 @@ impl ViewerApp {
                 match result {
                     Ok(page) => {
                         view.state.error = None;
-                        if view.state.apply_newer_page(page) > 0 {
+                        let added = view.state.apply_newer_page_for(&target_session, page);
+                        if added.unwrap_or(0) > 0 {
                             view.message_scroll.scroll_to_bottom();
                         }
                     }
@@ -1595,19 +1788,19 @@ impl ViewerApp {
         if self.cache_syncing {
             return;
         }
-        let Some(db_path) = self.current_db_path.clone() else {
+        // cache_path 在打开数据库成功时确定（与当前库一致，避免写入其他库的缓存）
+        let Some(cache_path) = self.cache_path.clone() else {
             self.state.error = Some("请先打开数据库".into());
             cx.notify();
             return;
         };
-        let cache_path = self
-            .cache_path
-            .clone()
-            .unwrap_or_else(|| cache_path_for(&db_path));
-        self.cache_path = Some(cache_path.clone());
         self.cache_syncing = true;
         self.state.error = None;
-        self.state.status = "正在增量同步搜索缓存（单次最多约 20 个会话 / 5 万条消息）…".into();
+        // 注意：搜索缓存保存的是解密后的明文消息，位于应用缓存目录
+        self.state.status = format!(
+            "正在增量同步搜索缓存（明文，位于 {}；单次最多约 20 个会话 / 5 万条消息）…",
+            cache_path.display()
+        );
 
         let Some(bg) = self.bg_db() else {
             self.cache_syncing = false;
@@ -1625,11 +1818,13 @@ impl ViewerApp {
         let task = cx.background_spawn(async move {
             let db = bg.open()?;
             let mut cache = SearchCache::open(&cache_path_for_task)?;
-            cache.sync_db(&db, &options)
+            let stats = cache.sync_db(&db, &options)?;
+            // 同步后的缓存连接直接交给 UI 状态，不在主线程重新打开
+            Ok::<_, CoreError>((stats, cache))
         });
 
         cx.spawn(async move |this, cx| {
-            let result: CoreResult<CacheBuildStats> = task.await;
+            let result: CoreResult<(CacheBuildStats, SearchCache)> = task.await;
             let _ = this.update(cx, |view, cx| {
                 if view.open_seq != open_seq {
                     // 同步期间已切换到其他数据库：结果属于旧库，丢弃
@@ -1637,8 +1832,10 @@ impl ViewerApp {
                 }
                 view.cache_syncing = false;
                 match result {
-                    Ok(stats) => match view.state.open_search_cache(&cache_path) {
-                        Ok(_) => {
+                    Ok((stats, cache)) => {
+                        view.state.set_search_cache(cache);
+                        view.cache_available = true;
+                        {
                             let suffix = if stats.truncated {
                                 "（已截断，可再次点击继续增量同步）"
                             } else {
@@ -1656,11 +1853,7 @@ impl ViewerApp {
                                 .as_ref()
                                 .map(|e| format!("部分会话读取失败（下次同步重试）: {e}"));
                         }
-                        Err(e) => {
-                            view.state.error = Some(e.to_string());
-                            view.state.status = "打开搜索缓存失败".into();
-                        }
-                    },
+                    }
                     Err(e) => {
                         view.state.error = Some(e.to_string());
                         view.state.status = "搜索缓存同步失败".into();
@@ -1701,19 +1894,11 @@ impl ViewerApp {
             session.id.chat_id,
             ext
         );
-        let picked = rfd::FileDialog::new()
-            .set_title(if mhtml {
-                "导出 MHTML（含内嵌图片）"
-            } else {
-                "导出 HTML"
-            })
-            .set_file_name(&default_name)
-            .save_file();
-        let Some(path) = picked else { return };
         if self.exporting {
             self.state.error = Some("已有导出任务在进行中".into());
             return;
         }
+        // 先取快照（对应用户点击时看到的内容），再弹出异步保存对话框，不阻塞事件循环
         let (session, messages) = match self.state.export_snapshot() {
             Ok(v) => v,
             Err(e) => {
@@ -1721,6 +1906,37 @@ impl ViewerApp {
                 return;
             }
         };
+        let dialog = rfd::AsyncFileDialog::new()
+            .set_title(if mhtml {
+                "导出 MHTML（含内嵌图片）"
+            } else {
+                "导出 HTML"
+            })
+            .set_file_name(&default_name)
+            .save_file();
+        cx.spawn(async move |this, cx| {
+            let Some(handle) = dialog.await else { return };
+            let path = handle.path().to_path_buf();
+            let _ = this.update(cx, |view, cx| {
+                view.start_export(path, session, messages, mhtml, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_export(
+        &mut self,
+        path: PathBuf,
+        session: Session,
+        messages: Vec<Message>,
+        mhtml: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.exporting {
+            self.state.error = Some("已有导出任务在进行中".into());
+            return;
+        }
         let count = messages.len();
         self.exporting = true;
         self.state.error = None;
@@ -1766,12 +1982,23 @@ impl ViewerApp {
                 cx.notify();
                 return;
             }
-            if p.is_file() {
-                let nt_data = self.current_nt_data.clone().or_else(|| infer_nt_data(p));
-                self.open_database(p.clone(), None, nt_data, window, cx);
-                cx.notify();
-                return;
-            }
+        }
+        // 未拖入目录：取第一个路径按数据库打开（文件检查与 nt_data 推断在后台完成）
+        if let Some(p) = list.first() {
+            let nt_data = self.current_nt_data.clone();
+            let infer = nt_data.is_none();
+            self.open_database(
+                OpenRequest {
+                    path: p.clone(),
+                    key_text: None,
+                    key_file: None,
+                    nt_data,
+                    infer_nt_data: infer,
+                },
+                window,
+                cx,
+            );
+            cx.notify();
         }
     }
 
@@ -1835,6 +2062,7 @@ impl ViewerApp {
         };
         let limit = self.state.page_size;
         let seq = self.next_nav_seq();
+        let target_session = session.clone();
         let task = cx.background_spawn(async move {
             let db = bg.open()?;
             UiState::fetch_jump_page(&db, &session, msg_id, timestamp, limit)
@@ -1847,7 +2075,12 @@ impl ViewerApp {
                 }
                 match result {
                     Ok(target) => {
-                        let ix = view.state.apply_jump(msg_id, timestamp, target);
+                        let Some(ix) =
+                            view.state
+                                .apply_jump_for(&target_session, msg_id, timestamp, target)
+                        else {
+                            return;
+                        };
                         view.highlight_msg_id = view.state.messages.get(ix).map(|m| m.msg_id);
                         view.message_scroll
                             .scroll_to_item(ix, ScrollStrategy::Center);
@@ -2289,7 +2522,8 @@ impl ViewerApp {
     }
 
     fn render_message_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let Some(msg) = self.state.messages.get(ix).cloned() else {
+        // 借用而非克隆整条消息（含全部 segments），避免每帧复制
+        let Some(msg) = self.state.messages.get(ix) else {
             return div().into_any_element();
         };
         let day_change = ix == 0
@@ -2300,7 +2534,7 @@ impl ViewerApp {
                 .map(|prev| prev.date_bucket != msg.date_bucket)
                 .unwrap_or(true);
         let show_media = self.state.show_media;
-        let height = estimate_message_height(&msg, show_media, day_change);
+        let height = estimate_message_height(msg, show_media, day_change);
         let is_system = msg.sender_uid.is_empty() && !msg.is_self;
         let who = if msg.is_self {
             "我".to_string()
@@ -3171,13 +3405,11 @@ impl ViewerApp {
                 )
             })
             .unwrap_or_else(|| "未选择会话".into());
-        let total_msgs: i64 = self
-            .state
-            .all_sessions
-            .iter()
-            .map(|s| s.msg_count.max(0))
-            .sum();
-        let damaged = self.state.all_sessions.iter().filter(|s| s.damaged).count();
+        // 汇总统计在打开数据库时计算并缓存，避免每帧遍历全部会话
+        let SessionStats {
+            total_msgs,
+            damaged,
+        } = self.session_stats;
         let (aux_profiles, aux_groups, aux_warnings) = self
             .state
             .db
@@ -3362,6 +3594,12 @@ impl ViewerApp {
 
         let show_media = self.state.show_media;
         let key = SizeCacheKey {
+            session_hash: self
+                .state
+                .selected
+                .as_ref()
+                .map(|sel| stable_text_hash(&UiState::session_key(sel)))
+                .unwrap_or(0),
             len: self.state.messages.len(),
             first_id: self.state.messages.first().map(|m| m.msg_id).unwrap_or(0),
             last_id: self.state.messages.last().map(|m| m.msg_id).unwrap_or(0),
@@ -3832,10 +4070,6 @@ impl ViewerApp {
 
 impl Render for ViewerApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.confirm_key_requested {
-            self.confirm_key_requested = false;
-            self.confirm_key(_window, cx);
-        }
         let mut root = div()
             .relative()
             .size_full()

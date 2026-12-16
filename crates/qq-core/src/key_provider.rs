@@ -1,6 +1,7 @@
 use crate::error::{CoreError, CoreResult};
 use std::ops::Deref;
 use std::path::Path;
+use zeroize::Zeroize;
 
 /// 密钥材料。Drop 时清零内存，禁止写入日志。
 #[derive(Clone)]
@@ -11,8 +12,11 @@ impl Passphrase {
         Ok(Passphrase(parse_passphrase(input)?))
     }
     pub fn from_file(path: &Path) -> CoreResult<Self> {
-        let text = std::fs::read_to_string(path).map_err(CoreError::Io)?;
-        Self::from_input(text.trim())
+        let mut text = std::fs::read_to_string(path).map_err(CoreError::Io)?;
+        let r = Self::from_input(text.trim());
+        // 读出的明文口令用后清零
+        text.zeroize();
+        r
     }
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Passphrase(bytes)
@@ -35,9 +39,8 @@ impl Deref for Passphrase {
 }
 impl Drop for Passphrase {
     fn drop(&mut self) {
-        for b in self.0.iter_mut() {
-            *b = 0;
-        }
+        // zeroize 使用 volatile 写，避免被编译器优化掉
+        self.0.zeroize();
     }
 }
 impl std::fmt::Debug for Passphrase {
@@ -50,6 +53,9 @@ impl std::fmt::Debug for Passphrase {
 /// - 32 位十六进制 → 16 字节原始密钥（当前样本 .ntqq_key 格式，已验证）
 /// - 64 位十六进制 → 32 字节原始密钥
 /// - 其他字符串 → 原始字节作为 passphrase
+///
+/// 注意：恰为 32/64 位十六进制字符的“普通字符串口令”会被当作 hex 解码，
+/// 与按原始字节使用存在歧义；当前保持该行为（与 .ntqq_key 格式兼容优先）。
 pub fn parse_passphrase(input: &str) -> CoreResult<Vec<u8>> {
     let s = input.trim();
     if s.is_empty() {
@@ -62,7 +68,7 @@ pub fn parse_passphrase(input: &str) -> CoreResult<Vec<u8>> {
 }
 
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
@@ -116,8 +122,10 @@ use sha2::{Digest, Sha512};
 
 pub fn derive_enc_key(passphrase: &[u8], salt: &[u8; 16]) -> [u8; 32] {
     let v = pbkdf2_hmac_sha512(passphrase, salt, 4000, 32);
+    let mut v = v;
     let mut out = [0u8; 32];
     out.copy_from_slice(&v[..32]);
+    v.zeroize();
     out
 }
 
@@ -128,6 +136,7 @@ pub fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iter: u32, out_len: usiz
         let mut msg = salt.to_vec();
         msg.extend_from_slice(&block.to_be_bytes());
         let mut u = hmac_sha512(password, &msg);
+        msg.zeroize();
         let mut t = u;
         let mut i = 1u32;
         while i < iter {
@@ -138,7 +147,14 @@ pub fn pbkdf2_hmac_sha512(password: &[u8], salt: &[u8], iter: u32, out_len: usiz
             i += 1;
         }
         out.extend_from_slice(&t);
+        // 中间缓冲用后清零
+        u.zeroize();
+        t.zeroize();
         block += 1;
+    }
+    // truncate 不会清除尾部字节，先清零多余部分
+    if out.len() > out_len {
+        out[out_len..].zeroize();
     }
     out.truncate(out_len);
     out
@@ -161,13 +177,19 @@ fn hmac_sha512(key: &[u8], msg: &[u8]) -> [u8; 64] {
     let mut h1 = Sha512::new();
     h1.update(ipad);
     h1.update(msg);
-    let inner = h1.finalize();
+    let mut inner = h1.finalize();
     let mut h2 = Sha512::new();
     h2.update(opad);
     h2.update(inner);
-    let r = h2.finalize();
+    let mut r = h2.finalize();
     let mut out = [0u8; 64];
     out.copy_from_slice(&r);
+    // 派生过程中的密钥相关缓冲清零
+    k.zeroize();
+    ipad.zeroize();
+    opad.zeroize();
+    inner.as_mut_slice().zeroize();
+    r.as_mut_slice().zeroize();
     out
 }
 

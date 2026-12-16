@@ -415,6 +415,10 @@ mod win {
             if found_in_proc {
                 return Ok(());
             }
+            if total_scanned >= MAX_TOTAL_SCAN {
+                // 达到总扫描上限：停止扫描其余进程，但仍验证已收集的候选
+                break;
+            }
         }
         if opened == 0 {
             return Err(CoreError::MemoryScan(
@@ -446,9 +450,8 @@ mod win {
         let mut address: usize = 0;
         loop {
             if *total_scanned >= MAX_TOTAL_SCAN {
-                return Err(CoreError::MemoryScan(
-                    "已扫描内存达到上限仍未找到密钥，已中止（请手动输入）".into(),
-                ));
+                // 达到上限时不直接报错：返回后由调用方验证已收集的密集区候选
+                break;
             }
             let mut mbi = MaybeUninit::<MemoryBasicInformation>::zeroed();
             let ret = unsafe {
