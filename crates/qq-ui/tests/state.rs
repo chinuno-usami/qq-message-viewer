@@ -274,3 +274,81 @@ fn hot_wal_can_be_explicitly_ignored() {
     assert!(state.db.as_ref().unwrap().hot_wal.is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn synthetic_page(ids: std::ops::Range<i64>, has_more: bool) -> qq_core::nt_db::MessagePage {
+    let sid = qq_core::model::SessionId {
+        table: "c2c_msg_table".into(),
+        chat_id: 1,
+        peer_uid: "u".into(),
+        peer_qq: 1,
+    };
+    let messages = ids
+        .map(|i| qq_core::model::Message {
+            msg_id: i,
+            seq: i,
+            session: sid.clone(),
+            time: i,
+            date_bucket: 0,
+            sender_uid: "u".into(),
+            sender_qq: 1,
+            sender_name: String::new(),
+            sender_card: String::new(),
+            is_self: false,
+            outer_type: 2,
+            chat_type: 1,
+            segments: Vec::new(),
+        })
+        .collect();
+    qq_core::nt_db::MessagePage {
+        messages,
+        has_more,
+        damaged: false,
+        skipped: 0,
+    }
+}
+
+#[test]
+fn loaded_messages_are_windowed() {
+    use qq_ui::state::MAX_LOADED_MESSAGES;
+    let session = qq_core::model::Session {
+        id: qq_core::model::SessionId {
+            table: "c2c_msg_table".into(),
+            chat_id: 1,
+            peer_uid: "u".into(),
+            peer_qq: 1,
+        },
+        kind: SessionKind::C2c,
+        title: "t".into(),
+        last_msg_time: 0,
+        last_msg_id: 0,
+        msg_count: 0,
+        damaged: false,
+    };
+    let mut st = UiState::new();
+    let top = 1_000_000i64;
+    st.apply_selected_page(session, synthetic_page(top - 500..top, true));
+    // 不断加载更早，内存中条数不超过上限，最新端被裁掉并允许再加载更新
+    let mut hi = top - 500;
+    for _ in 0..20 {
+        st.apply_older_page(synthetic_page(hi - 500..hi, true));
+        hi -= 500;
+    }
+    assert_eq!(st.messages.len(), MAX_LOADED_MESSAGES);
+    assert!(st.has_more_newer);
+    assert_eq!(st.messages.first().unwrap().msg_id, hi);
+    // 重叠页去重
+    let first = st.messages.first().unwrap().msg_id;
+    st.apply_older_page(synthetic_page(first - 10..first + 10, true));
+    assert_eq!(st.messages.first().unwrap().msg_id, first - 10);
+    let ids: std::collections::HashSet<i64> = st.messages.iter().map(|m| m.msg_id).collect();
+    assert_eq!(ids.len(), st.messages.len());
+    // 反向加载更新，最旧端被裁掉
+    let mut lo = st.messages.last().unwrap().msg_id + 1;
+    for _ in 0..20 {
+        st.apply_newer_page(synthetic_page(lo..lo + 500, true));
+        lo += 500;
+    }
+    assert_eq!(st.messages.len(), MAX_LOADED_MESSAGES);
+    assert!(st.has_more_older);
+    assert_eq!(st.messages.last().unwrap().msg_id, lo - 1);
+}

@@ -133,11 +133,16 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
                                 );
                             }
                             MediaMode::Mhtml(resources) => {
-                                if let Ok(bytes) = std::fs::read(path) {
+                                // 以文件内容的 magic 字节确定 MIME，不信任消息里的扩展名，
+                                // 避免把非图片文件内嵌进导出。
+                                let loaded = std::fs::read(path)
+                                    .ok()
+                                    .and_then(|b| sniff_image_mime(&b).map(|m| (m, b)));
+                                if let Some((sniffed, bytes)) = loaded {
                                     let cid = format!("img{}", resources.len());
                                     resources.push(Resource {
                                         cid: cid.clone(),
-                                        mime: mime.to_string(),
+                                        mime: sniffed.to_string(),
                                         bytes,
                                     });
                                     let _ = write!(out, "<div class=\"media\"><img src=\"cid:{}\" alt=\"{}\" style=\"max-width:320px;height:auto\"></div>", cid, html_escape(name));
@@ -409,7 +414,7 @@ pub fn export_mhtml_file(path: &Path, session: &Session, messages: &[Message]) -
         let mut mode = MediaMode::Mhtml(&mut resources);
         render_document(session, messages, &mut mode)
     };
-    let boundary = "----=_NextPart_QQ_VIEWER";
+    let boundary = unique_boundary(&html, &resources);
     let mut out = String::new();
     out.push_str("MIME-Version: 1.0\r\n");
     let _ = write!(
@@ -417,20 +422,64 @@ pub fn export_mhtml_file(path: &Path, session: &Session, messages: &[Message]) -
         "Content-Type: multipart/related; boundary=\"{}\"; type=\"text/html\"\r\n\r\n",
         boundary
     );
-    let _ = write!(out, "--{}\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: 8bit\r\nContent-Location: https://qq-viewer.local/index.html\r\n\r\n", boundary);
-    out.push_str(&html);
+    // HTML 正文用 base64：消息内容里的换行/伪造 boundary 无法突破 MIME 结构，
+    // 同时满足 RFC 5322 行长限制。
+    let _ = write!(out, "--{}\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Transfer-Encoding: base64\r\nContent-Location: https://qq-viewer.local/index.html\r\n\r\n", boundary);
+    push_base64_lines(&mut out, html.as_bytes());
     out.push_str("\r\n");
     for r in &resources {
         let _ = write!(out, "--{}\r\nContent-Type: {}\r\nContent-Transfer-Encoding: base64\r\nContent-Location: cid:{}\r\n\r\n", boundary, r.mime, r.cid);
-        let encoded = base64_encode(&r.bytes);
-        for chunk in encoded.as_bytes().chunks(76) {
-            out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
-            out.push_str("\r\n");
-        }
+        push_base64_lines(&mut out, &r.bytes);
         out.push_str("\r\n");
     }
     let _ = write!(out, "--{}--\r\n", boundary);
     std::fs::write(path, out.as_bytes()).map_err(CoreError::Io)
+}
+
+fn push_base64_lines(out: &mut String, data: &[u8]) {
+    let encoded = base64_encode(data);
+    for chunk in encoded.as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        out.push_str("\r\n");
+    }
+}
+
+/// 生成本次导出唯一的 MIME boundary（不出现在任何正文中）。
+/// 正文已 base64 编码，含 `=_` 的 boundary 本就不可能与 base64 字符集碰撞，这里再做一次显式校验。
+fn unique_boundary(html: &str, resources: &[Resource]) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    loop {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        h.write_usize(resources.len());
+        let b = format!("----=_NextPart_QQ_VIEWER_{:016x}", h.finish());
+        if !html.contains(&b) && !resources.iter().any(|r| r.cid.contains(&b)) {
+            return b;
+        }
+    }
+}
+
+/// 按文件头 magic 字节识别常见图片格式。
+fn sniff_image_mime(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if b.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
 }
 
 fn fmt_time(ts: i64) -> String {
@@ -514,5 +563,75 @@ mod tests {
         assert!(html.contains("&lt;聊天&gt;"));
         assert!(html.contains("hi &lt;script&gt;<br>line2"));
         assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn mhtml_resists_boundary_injection_and_sniffs_images() {
+        let dir = std::env::temp_dir().join(format!("qq-mhtml-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let fake = dir.join("fake.png");
+        std::fs::write(&fake, b"not an image: secret").unwrap();
+        let real = dir.join("real.bin");
+        std::fs::write(&real, b"\x89PNG\r\n\x1a\nrest").unwrap();
+        let sid = crate::model::SessionId {
+            table: "c2c_msg_table".into(),
+            chat_id: 1,
+            peer_uid: "u".into(),
+            peer_qq: 2,
+        };
+        let session = Session {
+            id: sid.clone(),
+            kind: crate::model::SessionKind::C2c,
+            title: "t".into(),
+            last_msg_time: 0,
+            last_msg_id: 0,
+            msg_count: 1,
+            damaged: false,
+        };
+        let img = |p: &std::path::Path| Segment::Image {
+            md5: String::new(),
+            file_name: "x.png".into(),
+            width: 0,
+            height: 0,
+            local_path: Some(p.to_string_lossy().to_string()),
+            raw_local_path: None,
+            size: 0,
+        };
+        let injected =
+            "a\r\n------=_NextPart_QQ_VIEWER\r\nContent-Type: text/html\r\n\r\n<script>x</script>";
+        let msg = Message {
+            msg_id: 1,
+            seq: 1,
+            session: sid,
+            time: 1700000000,
+            date_bucket: 0,
+            sender_uid: "u_x".into(),
+            sender_qq: 2,
+            sender_name: "n".into(),
+            sender_card: String::new(),
+            is_self: false,
+            outer_type: 2,
+            chat_type: 1,
+            segments: vec![
+                Segment::Text {
+                    text: injected.into(),
+                    at_qq: None,
+                    at_uid: None,
+                },
+                img(&fake),
+                img(&real),
+            ],
+        };
+        let out_path = dir.join("out.mhtml");
+        export_mhtml_file(&out_path, &session, &[msg]).unwrap();
+        let out = std::fs::read_to_string(&out_path).unwrap();
+        // 正文 base64 编码：原始文本不以明文出现，伪造头无法生效
+        assert!(!out.contains("<script>"));
+        assert!(!out.contains("Content-Type: text/html\r\n\r\n"));
+        assert!(out.lines().all(|l| l.len() <= 998));
+        // 非图片内容不嵌入，真实 PNG 嵌入且 MIME 来自 magic
+        assert!(!out.contains(&base64_encode(b"not an image: secret")));
+        assert_eq!(out.matches("Content-Type: image/png").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

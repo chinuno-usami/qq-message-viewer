@@ -13,7 +13,11 @@ fn usage() -> &'static str {
     "qq-cli — QQNT nt_msg.db 只读调试/验证工具
 
 用法:
-  qq-cli [--db <nt_msg.db>] [--key <hex或文本>] [--key-file <.ntqq_key>] [--nt-data <dir>] [--ignore-wal] <command> [args]
+  qq-cli [--db <nt_msg.db>] [--key-file <.ntqq_key>] [--key -] [--nt-data <dir>] [--ignore-wal] <command> [args]
+
+  全局参数必须写在命令名之前。密钥来源优先级：--key-file > --key > 环境变量 QQ_NT_KEY
+  > 数据库同目录/当前目录的 .ntqq_key。`--key -` 从标准输入读取；
+  `--key <明文>` 仍可用，但会暴露在进程列表/shell 历史中，不推荐。
 
 命令:
   validate-key                       校验密钥与数据库（sqlite_master / 关键表）
@@ -61,7 +65,7 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
         nt_data: None,
         ignore_wal: false,
     };
-    let mut rest = Vec::new();
+    // 全局参数只在命令名之前解析：命令后的参数（包括与全局参数同名的关键词）原样交给子命令。
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -81,11 +85,24 @@ fn parse_global(args: &[String]) -> Result<(GlobalOpts, Vec<String>), String> {
                 println!("{}", usage());
                 std::process::exit(0);
             }
-            _ => rest.push(a.clone()),
+            _ => break,
         }
         i += 1;
     }
-    Ok((opts, rest))
+    Ok((opts, args[i..].to_vec()))
+}
+
+/// 从标准输入读取一行密钥（`--key -`），避免密钥出现在进程列表/shell 历史。
+fn read_key_from_stdin() -> Result<Passphrase, String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| format!("从标准输入读取密钥失败: {e}"))?;
+    let key = Passphrase::from_input(line.trim()).map_err(|e| e.to_string());
+    // 尽力清零临时明文
+    let mut bytes = line.into_bytes();
+    bytes.fill(0);
+    key
 }
 
 fn load_key(opts: &GlobalOpts) -> Result<Option<Passphrase>, String> {
@@ -95,16 +112,24 @@ fn load_key(opts: &GlobalOpts) -> Result<Option<Passphrase>, String> {
             .map_err(|e| e.to_string());
     }
     if let Some(val) = &opts.key {
-        // 若传入的是已存在的密钥文件路径也兼容
-        let p = Path::new(val);
-        if p.is_file() {
-            return Passphrase::from_file(p)
-                .map(Some)
-                .map_err(|e| e.to_string());
+        if val == "-" {
+            return read_key_from_stdin().map(Some);
         }
+        eprintln!(
+            "警告: --key <明文> 会出现在进程列表与 shell 历史中，\
+             建议改用 --key-file、--key -（标准输入）或环境变量 QQ_NT_KEY"
+        );
         return Passphrase::from_input(val)
             .map(Some)
             .map_err(|e| e.to_string());
+    }
+    if let Some(val) = std::env::var_os("QQ_NT_KEY") {
+        let val = val.to_string_lossy();
+        if !val.trim().is_empty() {
+            return Passphrase::from_input(&val)
+                .map(Some)
+                .map_err(|e| e.to_string());
+        }
     }
     // 未显式指定：尝试 db 同目录 / 当前目录的 .ntqq_key（仅加密库需要）
     if !is_plain_sqlite(&opts.db) {
@@ -1150,4 +1175,38 @@ fn cmd_search_cache(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn global_flags_stop_at_command() {
+        let (opts, rest) = parse_global(&v(&[
+            "--db",
+            "a.db",
+            "--ignore-wal",
+            "search",
+            "s",
+            "--db",
+            "--ignore-wal",
+        ]))
+        .unwrap();
+        assert_eq!(opts.db, PathBuf::from("a.db"));
+        assert!(opts.ignore_wal);
+        // 命令后的同名参数原样保留给子命令（例如作为搜索关键词）
+        assert_eq!(rest, v(&["search", "s", "--db", "--ignore-wal"]));
+    }
+
+    #[test]
+    fn global_flags_after_command_are_not_consumed() {
+        let (opts, rest) = parse_global(&v(&["list-sessions", "--key", "abc"])).unwrap();
+        assert!(opts.key.is_none());
+        assert_eq!(rest, v(&["list-sessions", "--key", "abc"]));
+    }
 }

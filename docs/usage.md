@@ -2,12 +2,13 @@
 
 ## 1. 打开数据库
 
-1. 关闭 QQ，或复制 `nt_msg.db`（连同非空的 `-wal`/`-shm`）到工作目录。
+1. 完全退出 QQ 后再复制 `nt_msg.db` 到工作目录（退出后 WAL 会合并回主库）。
+   查看器不读取 `-wal`：若存在非空 `-wal` 会提示拒绝打开，可选择“忽略 WAL”，但最新消息可能缺失。
 2. 启动 `qq-viewer`：
    - 点击“打开数据库”或把 `.db` 文件拖入窗口；
-   - 也可 `qq-viewer --db <path> [--key <key>|--key-file <.ntqq_key>] [--nt-data <nt_data>]`。
+   - 也可 `qq-viewer --db <path> [--key-file <.ntqq_key>] [--nt-data <nt_data>]`。
 3. 加密库密钥获取顺序：
-   - `--key` / `--key-file`；
+   - `--key-file`（推荐）/ 环境变量 `QQ_NT_KEY` / `--key <明文>`（会暴露在进程列表与 shell 历史中，不推荐）；
    - 数据库同目录或当前目录 `.ntqq_key`；
    - Windows 已通过 DPAPI 保存的密钥；
    - 手动输入窗口（可读取 `.ntqq_key` 文件）。
@@ -26,7 +27,8 @@
 %LOCALAPPDATA%\qq-message-viewer\ntqq_key.dpapi
 ```
 
-仅当前 Windows 用户可解密。取消勾选会删除该文件。Linux 不提供持久化（仅内存）。
+仅当前 Windows 用户可解密。在密钥窗口中主动取消勾选并确认后才会删除该文件；
+仅临时输入其他库的密钥不会影响已保存的密钥。Linux 不提供持久化（仅内存）。
 
 ### Windows 可选：从 QQ 进程内存提取
 

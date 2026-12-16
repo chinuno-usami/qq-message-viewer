@@ -5,8 +5,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# 默认只读；仅 publish 作业需要写 Release
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,7 +16,7 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install system dependencies
         run: |
@@ -28,14 +29,17 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libwayland-dev libvulkan-dev
 
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
 
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p qq-cli
-      - run: cargo build --release --locked -p qq-ui --features gpui
+      # 发布包静态链接内置 SQLite，避免依赖目标机 libsqlite3 版本（FTS5 trigram 需 >= 3.34）
+      - run: cargo build --release --locked -p qq-cli --features bundled-sqlite
+      - run: cargo build --release --locked -p qq-ui --features gpui,bundled-sqlite
       - run: bash scripts/package-linux.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-x64
           path: dist/qq-viewer-linux-x64.tar.gz
@@ -47,16 +51,18 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: false
 
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p qq-cli
       - run: cargo build --release --locked -p qq-ui --features gpui
       - run: pwsh scripts/package-windows.ps1
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows-x64
           path: dist/qq-viewer-windows-x64.zip
@@ -66,11 +72,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: |
             artifacts/release-linux-x64/qq-viewer-linux-x64.tar.gz

@@ -82,7 +82,12 @@ impl StartupArgs {
             };
             match a.as_str() {
                 "--db" => out.db = take(&mut i).map(PathBuf::from),
-                "--key" => out.key = take(&mut i),
+                "--key" => {
+                    out.key = take(&mut i);
+                    eprintln!(
+                        "警告: --key <明文> 会出现在进程列表与 shell 历史中，建议改用 --key-file 或环境变量 QQ_NT_KEY"
+                    );
+                }
                 "--key-file" => out.key_file = take(&mut i).map(PathBuf::from),
                 "--nt-data" => out.nt_data = take(&mut i).map(PathBuf::from),
                 "--help" | "-h" => out.help = true,
@@ -90,6 +95,11 @@ impl StartupArgs {
                 _ => {}
             }
             i += 1;
+        }
+        if out.key.is_none() && out.key_file.is_none() {
+            out.key = std::env::var("QQ_NT_KEY")
+                .ok()
+                .filter(|k| !k.trim().is_empty());
         }
         out
     }
@@ -99,7 +109,9 @@ fn usage() -> &'static str {
     "qq-viewer — QQNT 聊天记录只读查看器
 
 用法:
-  qq-viewer [--db <nt_msg.db>] [--key <hex或文本>] [--key-file <.ntqq_key>] [--nt-data <目录>]
+  qq-viewer [--db <nt_msg.db>] [--key-file <.ntqq_key>] [--nt-data <目录>]
+
+密钥也可通过环境变量 QQ_NT_KEY 提供；--key <明文> 仍可用但会暴露在进程列表中，不推荐。
 
 不传 --db 时可在界面中点击“打开数据库”或直接拖入文件。
 加密库默认尝试同目录 .ntqq_key，失败会弹出密钥输入框。"
@@ -262,6 +274,16 @@ fn parse_timestamp_input(text: &str) -> Option<i64> {
 struct DetailOverlay {
     title: String,
     content: String,
+}
+
+/// 消息高度估算缓存键：消息列表边界/长度、媒体显示开关与媒体定位版本任一变化即重算。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SizeCacheKey {
+    len: usize,
+    first_id: i64,
+    last_id: i64,
+    show_media: bool,
+    media_rev: u64,
 }
 
 fn stable_text_hash(text: &str) -> u64 {
@@ -430,11 +452,7 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
                 height,
                 ..
             } => {
-                let exists = show_media
-                    && local_path
-                        .as_deref()
-                        .map(|p| Path::new(p).is_file())
-                        .unwrap_or(false);
+                let exists = show_media && local_path.is_some();
                 if exists {
                     158.0
                 } else {
@@ -466,11 +484,7 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
                                 height,
                                 ..
                             } => {
-                                let exists = show_media
-                                    && local_path
-                                        .as_deref()
-                                        .map(|p| Path::new(p).is_file())
-                                        .unwrap_or(false);
+                                let exists = show_media && local_path.is_some();
                                 if exists {
                                     158.0
                                 } else {
@@ -542,7 +556,7 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
                     + 18.0;
                 if let Some(p) = local_path.as_ref() {
                     card_h += estimated_text_height(p, 36, 17.0) + 6.0;
-                    if Path::new(p).is_file() {
+                    if !p.is_empty() {
                         card_h += 34.0;
                     }
                 }
@@ -575,11 +589,7 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
                 );
                 let mut card_h = estimated_text_height(&title, 28, 19.0)
                     + estimated_text_height(&meta, 34, 17.0);
-                if local_path
-                    .as_ref()
-                    .map(|p| Path::new(p).is_file())
-                    .unwrap_or(false)
-                {
+                if local_path.is_some() {
                     card_h += 36.0;
                 } else {
                     card_h += 4.0;
@@ -698,12 +708,19 @@ pub struct ViewerApp {
     key_dialog_error: Option<String>,
     confirm_key_requested: bool,
     remember_key: bool,
+    /// 用户在本次密钥窗口中是否主动切换过“记住密钥”（只有主动取消勾选才删除已存密钥）
+    remember_key_touched: bool,
     extracting_key: bool,
     save_key_on_success: bool,
     pending_notice: Option<String>,
     loading_text: Option<String>,
     cache_syncing: bool,
     cache_path: Option<PathBuf>,
+    exporting: bool,
+    /// 每次打开数据库递增；后台任务回调据此丢弃来自旧库的结果
+    open_seq: u64,
+    /// 消息高度估算缓存（避免每帧全量重算）
+    size_cache: Option<(SizeCacheKey, Rc<Vec<Size<Pixels>>>)>,
     preview_image: Option<PathBuf>,
     message_scroll: VirtualListScrollHandle,
     show_search_results: bool,
@@ -793,12 +810,16 @@ impl ViewerApp {
             key_dialog_error: None,
             confirm_key_requested: false,
             remember_key: false,
+            remember_key_touched: false,
             extracting_key: false,
             save_key_on_success: false,
             pending_notice: None,
             loading_text: None,
             cache_syncing: false,
             cache_path: None,
+            exporting: false,
+            open_seq: 0,
+            size_cache: None,
             preview_image: None,
             message_scroll: VirtualListScrollHandle::new(),
             show_search_results: false,
@@ -937,6 +958,7 @@ impl ViewerApp {
     ) {
         self.pending_key_path = Some(path);
         self.pending_key_nt_data = nt_data;
+        self.remember_key_touched = false;
         self.key_dialog_error = error;
         self.show_key_dialog = true;
         self.extracting_key = false;
@@ -969,6 +991,13 @@ impl ViewerApp {
         self.state.error = None;
         self.loading_text = Some("正在打开数据库并构建索引…".into());
         self.state.status = format!("正在打开 {} …", path.display());
+        // 新的打开操作：使所有在途的导航/搜索/同步/打开结果失效，并丢弃旧库状态
+        self.open_seq = self.open_seq.wrapping_add(1);
+        let open_seq = self.open_seq;
+        self.nav_seq = self.nav_seq.wrapping_add(1);
+        self.cache_path = None;
+        self.cache_syncing = false;
+        self.size_cache = None;
         self.current_db_path = Some(path.clone());
         self.current_nt_data = nt_data.clone();
         self.passphrase = key.clone();
@@ -982,9 +1011,10 @@ impl ViewerApp {
 
         let key_for_task = key;
         let nt_data_for_task = nt_data;
+        let path_for_task = path.clone();
         let task = cx.background_spawn(async move {
             UiState::open_with_options(
-                &path,
+                &path_for_task,
                 key_for_task.as_ref(),
                 nt_data_for_task.as_deref(),
                 ignore_hot_wal,
@@ -994,26 +1024,26 @@ impl ViewerApp {
         cx.spawn(async move |this, cx| {
             let result: CoreResult<UiState> = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.open_seq != open_seq {
+                    // 已有更新的打开操作，丢弃旧结果
+                    return;
+                }
                 view.loading_text = None;
                 match result {
                     Ok(mut state) => {
+                        // 打开成功：密钥窗口对应的待定路径不再需要
+                        view.pending_key_path = None;
+                        view.pending_key_nt_data = None;
                         // 尝试打开同目录已有的搜索缓存（不阻止打开）
-                        if let Some(db_path) = view.current_db_path.as_ref() {
-                            let cpath = cache_path_for(db_path);
-                            if cpath.is_file() {
-                                if state.open_search_cache(&cpath).is_ok() {
-                                    view.cache_path = Some(cpath);
-                                }
-                            }
+                        let cpath = cache_path_for(&path);
+                        if cpath.is_file() && state.open_search_cache(&cpath).is_ok() {
+                            view.cache_path = Some(cpath);
                         }
                         view.state = state;
                         view.message_scroll.scroll_to_bottom();
                         view.state.status = format!(
                             "已打开 {}（{} 个会话）",
-                            view.current_db_path
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default(),
+                            path.display(),
                             view.state.all_sessions.len()
                         );
                         if let Some(wal) = view.state.db.as_ref().and_then(|db| db.hot_wal.as_ref())
@@ -1047,16 +1077,10 @@ impl ViewerApp {
                         if is_hot_wal {
                             view.show_hot_wal_dialog = true;
                         } else if is_key_error {
-                            let path = view
-                                .pending_key_path
-                                .clone()
-                                .or_else(|| view.current_db_path.clone());
-                            let nt_data = view
-                                .pending_key_nt_data
-                                .clone()
-                                .or_else(|| view.current_nt_data.clone());
-                            view.pending_key_path = path;
-                            view.pending_key_nt_data = nt_data;
+                            // 密钥错误总是针对“本次”打开的库，不复用之前的待定路径
+                            view.pending_key_path = Some(path.clone());
+                            view.pending_key_nt_data = view.current_nt_data.clone();
+                            view.remember_key_touched = false;
                             view.show_key_dialog = true;
                             view.key_dialog_error = Some(e.to_string());
                         }
@@ -1089,7 +1113,9 @@ impl ViewerApp {
         self.key_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.save_key_on_success = self.remember_key && key_store::is_supported();
-        if key_store::is_supported() && !self.remember_key {
+        // 只有用户在本窗口主动取消勾选时才删除已保存密钥；
+        // 临时输入其他库的密钥不应清掉已存密钥。
+        if key_store::is_supported() && self.remember_key_touched && !self.remember_key {
             let _ = key_store::clear_saved_key();
         }
         let nt_data = self.pending_key_nt_data.clone();
@@ -1594,45 +1620,47 @@ impl ViewerApp {
             max_sessions: Some(20),
             page_size: 512,
         };
+        let open_seq = self.open_seq;
+        let cache_path_for_task = cache_path.clone();
         let task = cx.background_spawn(async move {
             let db = bg.open()?;
-            let mut cache = SearchCache::open(&cache_path)?;
+            let mut cache = SearchCache::open(&cache_path_for_task)?;
             cache.sync_db(&db, &options)
         });
 
         cx.spawn(async move |this, cx| {
             let result: CoreResult<CacheBuildStats> = task.await;
             let _ = this.update(cx, |view, cx| {
+                if view.open_seq != open_seq {
+                    // 同步期间已切换到其他数据库：结果属于旧库，丢弃
+                    return;
+                }
                 view.cache_syncing = false;
                 match result {
-                    Ok(stats) => {
-                        let open_res = view
-                            .cache_path
-                            .as_ref()
-                            .map(|p| view.state.open_search_cache(p))
-                            .transpose();
-                        match open_res {
-                            Ok(_) => {
-                                let suffix = if stats.truncated {
-                                    "（已截断，可再次点击继续增量同步）"
-                                } else {
-                                    ""
-                                };
-                                view.state.status = format!(
-                                    "搜索缓存同步：处理 {} 个会话，新增 {} 条消息，损坏会话 {}{}",
-                                    stats.sessions_processed,
-                                    stats.messages_added,
-                                    stats.damaged_sessions,
-                                    suffix
-                                );
-                                view.state.error = None;
-                            }
-                            Err(e) => {
-                                view.state.error = Some(e.to_string());
-                                view.state.status = "打开搜索缓存失败".into();
-                            }
+                    Ok(stats) => match view.state.open_search_cache(&cache_path) {
+                        Ok(_) => {
+                            let suffix = if stats.truncated {
+                                "（已截断，可再次点击继续增量同步）"
+                            } else {
+                                ""
+                            };
+                            view.state.status = format!(
+                                "搜索缓存同步：处理 {} 个会话，新增 {} 条消息，损坏会话 {}{}",
+                                stats.sessions_processed,
+                                stats.messages_added,
+                                stats.damaged_sessions,
+                                suffix
+                            );
+                            view.state.error = stats
+                                .last_error
+                                .as_ref()
+                                .map(|e| format!("部分会话读取失败（下次同步重试）: {e}"));
                         }
-                    }
+                        Err(e) => {
+                            view.state.error = Some(e.to_string());
+                            view.state.status = "打开搜索缓存失败".into();
+                        }
+                    },
                     Err(e) => {
                         view.state.error = Some(e.to_string());
                         view.state.status = "搜索缓存同步失败".into();
@@ -1682,21 +1710,44 @@ impl ViewerApp {
             .set_file_name(&default_name)
             .save_file();
         let Some(path) = picked else { return };
-        match self.state.export_html(&path, mhtml) {
-            Ok(()) => {
-                self.state.error = None;
-                self.state.status = format!(
-                    "已导出 {} 条消息到 {}",
-                    self.state.messages.len(),
-                    path.display()
-                );
-            }
+        if self.exporting {
+            self.state.error = Some("已有导出任务在进行中".into());
+            return;
+        }
+        let (session, messages) = match self.state.export_snapshot() {
+            Ok(v) => v,
             Err(e) => {
                 self.state.error = Some(e.to_string());
-                self.state.status = "导出失败".into();
+                return;
             }
-        }
-        let _ = cx;
+        };
+        let count = messages.len();
+        self.exporting = true;
+        self.state.error = None;
+        self.state.status = format!("正在导出 {} 条消息…", count);
+        // 导出（尤其 MHTML 读取并编码所有图片）放到后台线程，避免界面卡死
+        let path_for_task = path.clone();
+        let task = cx.background_spawn(async move {
+            crate::state::export_to_file(&path_for_task, &session, &messages, mhtml)
+        });
+        cx.spawn(async move |this, cx| {
+            let result: CoreResult<()> = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.exporting = false;
+                match result {
+                    Ok(()) => {
+                        view.state.error = None;
+                        view.state.status = format!("已导出 {} 条消息到 {}", count, path.display());
+                    }
+                    Err(e) => {
+                        view.state.error = Some(e.to_string());
+                        view.state.status = "导出失败".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_dropped_paths(
@@ -1876,24 +1927,37 @@ impl ViewerApp {
     }
 
     fn copy_image_to_clipboard(&mut self, path: &Path, cx: &mut Context<Self>) {
-        match std::fs::read(path) {
-            Ok(bytes) => match detect_image_format(&bytes) {
-                Some(format) => {
-                    let image = Image::from_bytes(format, bytes);
-                    cx.write_to_clipboard(ClipboardItem::new_image(&image));
-                    self.state.status = "已复制图片到剪贴板".into();
-                    self.state.error = None;
+        // 文件读取放到后台，写剪贴板回到 UI 线程
+        let path = path.to_path_buf();
+        let path_for_task = path.clone();
+        let task = cx.background_spawn(async move { std::fs::read(&path_for_task) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(bytes) => match detect_image_format(&bytes) {
+                        Some(format) => {
+                            let image = Image::from_bytes(format, bytes);
+                            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                            view.state.status = "已复制图片到剪贴板".into();
+                            view.state.error = None;
+                        }
+                        None => {
+                            view.state.error =
+                                Some("无法识别该图片格式，已改为复制文件路径".into());
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                path.display().to_string(),
+                            ));
+                        }
+                    },
+                    Err(e) => {
+                        view.state.error = Some(format!("读取图片失败: {e}"));
+                    }
                 }
-                None => {
-                    self.state.error = Some("无法识别该图片格式，已改为复制文件路径".into());
-                    cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
-                }
-            },
-            Err(e) => {
-                self.state.error = Some(format!("读取图片失败: {e}"));
-            }
-        }
-        cx.notify();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -2393,10 +2457,7 @@ impl ViewerApp {
                 height,
                 ..
             } => {
-                let path = local_path
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file());
+                let path = local_path.as_deref().map(PathBuf::from);
                 if show_media {
                     if let Some(path) = path {
                         let path_for_click = path.clone();
@@ -2551,10 +2612,7 @@ impl ViewerApp {
                     }
                 );
                 let meta = format!("{} · md5={}", human_size(*size), md5);
-                let existing = local_path
-                    .as_ref()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file());
+                let existing = local_path.as_ref().map(PathBuf::from);
                 let mut card = div()
                     .flex()
                     .flex_col()
@@ -2639,10 +2697,7 @@ impl ViewerApp {
                         .map(|p| format!(" · {}", p))
                         .unwrap_or_default()
                 );
-                let existing = local_path
-                    .as_ref()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file());
+                let existing = local_path.as_ref().map(PathBuf::from);
                 let mut card = div()
                     .flex()
                     .flex_col()
@@ -2778,8 +2833,8 @@ impl ViewerApp {
                 .into_any_element(),
             Segment::Forward { json } => {
                 let preview: String = json.chars().take(120).collect();
-                let content = pretty_detail_content(json);
-                let content_for_click = content.clone();
+                // 美化（JSON 解析）仅在点击展开时进行，避免每帧解析
+                let raw_for_click = json.clone();
                 div()
                     .id(format!("forward-card-{}-{}", msg_id, si))
                     .px_2()
@@ -2796,7 +2851,7 @@ impl ViewerApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.detail_overlay = Some(DetailOverlay {
                             title: "合并转发 / 卡片消息".into(),
-                            content: content_for_click.clone(),
+                            content: pretty_detail_content(&raw_for_click),
                         });
                         cx.notify();
                         cx.stop_propagation();
@@ -2812,8 +2867,8 @@ impl ViewerApp {
                         rest.find('"').map(|end| rest[..end].to_string())
                     })
                     .unwrap_or_else(|| xml.chars().take(100).collect());
-                let content = pretty_detail_content(xml);
-                let content_for_click = content.clone();
+                // 美化（JSON 解析）仅在点击展开时进行，避免每帧解析
+                let raw_for_click = xml.clone();
                 let title = format!("卡片消息：{}", name);
                 div()
                     .id(format!("ark-card-{}-{}", msg_id, si))
@@ -2830,7 +2885,7 @@ impl ViewerApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.detail_overlay = Some(DetailOverlay {
                             title: title.clone(),
-                            content: content_for_click.clone(),
+                            content: pretty_detail_content(&raw_for_click),
                         });
                         cx.notify();
                         cx.stop_propagation();
@@ -3306,19 +3361,33 @@ impl ViewerApp {
         }
 
         let show_media = self.state.show_media;
-        let mut sizes: Vec<Size<Pixels>> = Vec::with_capacity(self.state.messages.len());
-        for (ix, msg) in self.state.messages.iter().enumerate() {
-            let day_change = ix == 0
-                || self
-                    .state
-                    .messages
-                    .get(ix.saturating_sub(1))
-                    .map(|prev| prev.date_bucket != msg.date_bucket)
-                    .unwrap_or(true);
-            let h = estimate_message_height(msg, show_media, day_change);
-            sizes.push(size(px(0.), h));
-        }
-        let sizes = Rc::new(sizes);
+        let key = SizeCacheKey {
+            len: self.state.messages.len(),
+            first_id: self.state.messages.first().map(|m| m.msg_id).unwrap_or(0),
+            last_id: self.state.messages.last().map(|m| m.msg_id).unwrap_or(0),
+            show_media,
+            media_rev: self.state.media_rev,
+        };
+        let sizes = match self.size_cache.as_ref() {
+            Some((k, sizes)) if *k == key => sizes.clone(),
+            _ => {
+                let mut sizes: Vec<Size<Pixels>> = Vec::with_capacity(self.state.messages.len());
+                for (ix, msg) in self.state.messages.iter().enumerate() {
+                    let day_change = ix == 0
+                        || self
+                            .state
+                            .messages
+                            .get(ix.saturating_sub(1))
+                            .map(|prev| prev.date_bucket != msg.date_bucket)
+                            .unwrap_or(true);
+                    let h = estimate_message_height(msg, show_media, day_change);
+                    sizes.push(size(px(0.), h));
+                }
+                let sizes = Rc::new(sizes);
+                self.size_cache = Some((key, sizes.clone()));
+                sizes
+            }
+        };
         let view = cx.entity();
         let scroll = self.message_scroll.clone();
         let list = v_virtual_list(view, "message-list", sizes, |this, range, _window, cx| {
@@ -3666,9 +3735,7 @@ impl ViewerApp {
                     .label("记住密钥（DPAPI 加密保存）")
                     .on_change(cx.listener(|this, checked: &bool, _window, cx| {
                         this.remember_key = *checked;
-                        if !*checked {
-                            let _ = key_store::clear_saved_key();
-                        }
+                        this.remember_key_touched = true;
                         cx.notify();
                     })),
             );

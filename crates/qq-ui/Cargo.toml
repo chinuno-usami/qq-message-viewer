@@ -7,6 +7,7 @@ description = "UI 状态层与 GPUI 桌面视图"
 
 [features]
 default = []
+bundled-sqlite = ["qq-core/bundled-sqlite"]
 gpui = [
     "dep:gpui",
     "dep:gpui-base",

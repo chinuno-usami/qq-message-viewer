@@ -907,6 +907,81 @@ fn search_cache_fts_incremental_and_resume() {
 }
 
 #[test]
+fn search_cache_rescans_recent_edits_and_versions_schema() {
+    let dir = temp_dir("cache-rescan");
+    let db_path = build_small_db(&dir);
+    let cache_path = dir.join("cache.sqlite");
+    {
+        let mut cache = SearchCache::open(&cache_path).unwrap();
+        let db = NtDatabase::open(&db_path, None).unwrap();
+        cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+        assert_eq!(
+            cache
+                .search("hello alice", &CacheSearchFilter::default(), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    // 主库中消息 1 被编辑（内容变化）
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE c2c_msg_table SET [40800]=?1 WHERE [40001]=1",
+            rusqlite::params![msg_body_text("edited content 已编辑")],
+        )
+        .unwrap();
+    }
+    {
+        let mut cache = SearchCache::open(&cache_path).unwrap();
+        let db = NtDatabase::open(&db_path, None).unwrap();
+        let b = cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+        assert_eq!(b.messages_added, 0, "编辑不应计为新增");
+        assert!(cache
+            .search("hello alice", &CacheSearchFilter::default(), 10)
+            .unwrap()
+            .is_empty());
+        let hits = cache
+            .search("已编辑", &CacheSearchFilter::default(), 10)
+            .unwrap();
+        assert_eq!(hits.iter().map(|m| m.msg_id).collect::<Vec<_>>(), vec![1]);
+        let hits = cache
+            .search("edited content", &CacheSearchFilter::default(), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(cache.stats().unwrap().messages, 10);
+    }
+    // 旧版本（user_version 不符）缓存打开时自动重建
+    {
+        let conn = Connection::open(&cache_path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 0;").unwrap();
+    }
+    {
+        let mut cache = SearchCache::open(&cache_path).unwrap();
+        assert_eq!(cache.stats().unwrap().messages, 0);
+        let db = NtDatabase::open(&db_path, None).unwrap();
+        let b = cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+        assert_eq!(b.messages_added, 10);
+        // clear() 后 FTS 仍可用
+        cache.clear().unwrap();
+        assert_eq!(cache.stats().unwrap().messages, 0);
+        assert!(cache
+            .search("edited content", &CacheSearchFilter::default(), 10)
+            .unwrap()
+            .is_empty());
+        cache.sync_db(&db, &CacheBuildOptions::new()).unwrap();
+        assert_eq!(
+            cache
+                .search("edited content", &CacheSearchFilter::default(), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn open_shared_reuses_aux_and_self_identity() {
     let dir = temp_dir("shared");
     let db_path = build_small_db(&dir);

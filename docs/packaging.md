@@ -5,9 +5,12 @@
 先构建 release 产物：
 
 ```bash
-cargo build --release -p qq-cli
-cargo build --release -p qq-ui --features gpui
+cargo build --release -p qq-cli --features bundled-sqlite
+cargo build --release -p qq-ui --features gpui,bundled-sqlite
 ```
+
+Linux 发布包应启用 `bundled-sqlite`：静态链接内置 SQLite（含 FTS5 trigram），
+不依赖目标机 `libsqlite3`（系统 SQLite 需 >= 3.34 才支持搜索缓存）。Windows 始终使用内置 SQLite。
 
 Linux：
 

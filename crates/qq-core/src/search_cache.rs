@@ -57,6 +57,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS cached_messages_fts USING fts5(
 );
 "#;
 
+/// 缓存结构/文本提取规则版本。变更 SCHEMA_SQL、FTS_SQL 或 `message_plain_text`
+/// 时递增，旧缓存会在打开时自动清空重建。
+const CACHE_SCHEMA_VERSION: i64 = 2;
+
+/// 已完成会话每次增量同步时重新校对的“最新窗口”条数：
+/// 覆盖近期的撤回/编辑与多端漫游补入。
+const RECENT_RESCAN: usize = 200;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CachedMessage {
     pub msg_id: i64,
@@ -99,6 +107,8 @@ pub struct CacheBuildStats {
     pub messages_added: usize,
     pub truncated: bool,
     pub damaged_sessions: usize,
+    /// 最近一个因主库读取失败而被跳过的会话错误（用于提示）。
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,12 +175,33 @@ impl SearchCache {
     }
 
     fn ensure_schema(&self) -> CoreResult<()> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(CoreError::classify_sqlite)?;
+        if version != CACHE_SCHEMA_VERSION {
+            // 版本不符（含无版本号的旧缓存）：缓存可从主库重建，直接丢弃重建。
+            self.conn
+                .execute_batch(
+                    "BEGIN;
+                     DROP TABLE IF EXISTS cached_messages_fts;
+                     DROP TABLE IF EXISTS cached_messages;
+                     DROP TABLE IF EXISTS cached_sessions;
+                     COMMIT;",
+                )
+                .map_err(CoreError::classify_sqlite)?;
+        }
         self.conn
             .execute_batch(SCHEMA_SQL)
             .map_err(CoreError::classify_sqlite)?;
         self.conn
             .execute_batch(FTS_SQL)
             .map_err(CoreError::classify_sqlite)?;
+        if version != CACHE_SCHEMA_VERSION {
+            self.conn
+                .execute_batch(&format!("PRAGMA user_version = {CACHE_SCHEMA_VERSION};"))
+                .map_err(CoreError::classify_sqlite)?;
+        }
         Ok(())
     }
 
@@ -179,15 +210,17 @@ impl SearchCache {
     }
 
     pub fn clear(&mut self) -> CoreResult<()> {
-        self.conn.execute_batch(
-            "DROP TABLE IF EXISTS cached_messages_fts; DELETE FROM cached_messages; DELETE FROM cached_sessions;"
-        ).map_err(CoreError::classify_sqlite)?;
-        self.conn
-            .execute_batch(SCHEMA_SQL)
+        // 单事务内清空：中途崩溃不会留下缺失 FTS 表或半清空状态。
+        let tx = self
+            .conn
+            .transaction()
             .map_err(CoreError::classify_sqlite)?;
-        self.conn
-            .execute_batch(FTS_SQL)
-            .map_err(CoreError::classify_sqlite)?;
+        tx.execute_batch(
+            "DELETE FROM cached_messages; DELETE FROM cached_sessions; \
+             INSERT INTO cached_messages_fts(cached_messages_fts) VALUES('delete-all');",
+        )
+        .map_err(CoreError::classify_sqlite)?;
+        tx.commit().map_err(CoreError::classify_sqlite)?;
         Ok(())
     }
 
@@ -216,7 +249,11 @@ impl SearchCache {
         })
     }
 
-    /// 从主库同步到缓存（可重复调用：已完成会话只增量追加新消息，未完成会话继续向旧补齐）。
+    /// 从主库同步到缓存（可重复调用）。
+    ///
+    /// - 未完成会话：继续向旧补齐；
+    /// - 已完成会话：重新校对最新 `RECENT_RESCAN` 条（捕获撤回/编辑/漫游补入），再追加更新的消息；
+    /// - 单个会话读取失败不会中断其余会话，计入 `damaged_sessions` 并在下次同步重试。
     pub fn sync_db(
         &mut self,
         db: &NtDatabase,
@@ -241,20 +278,28 @@ impl SearchCache {
                 stats.truncated = true;
                 break;
             }
-            let (n, truncated, damaged) = self.sync_session(db, session, page_size, budget)?;
-            added += n;
+            let outcome = match self.sync_session(db, session, page_size, budget) {
+                Ok(o) => o,
+                // 缓存库自身写入失败（磁盘满/只读等）继续下去也没有意义，直接上抛
+                Err(SyncError::Cache(e)) => return Err(e),
+                // 主库读取失败：跳过该会话，游标保持不变，下次重试
+                Err(SyncError::Source(e)) => {
+                    stats.sessions_processed += 1;
+                    stats.damaged_sessions += 1;
+                    stats.last_error = Some(format!("{}: {}", session.title, e));
+                    continue;
+                }
+            };
+            added += outcome.added;
             stats.messages_added = added;
             stats.sessions_processed += 1;
-            stats.truncated |= truncated;
-            if damaged {
+            stats.truncated |= outcome.truncated;
+            if outcome.damaged {
                 stats.damaged_sessions += 1;
             }
-            if truncated {
-                // 当前会话未处理完，或达到全局预算
-                if options.max_messages.is_some() {
-                    stats.truncated = true;
-                    break;
-                }
+            if outcome.truncated && options.max_messages.is_some() {
+                // 达到全局预算
+                break;
             }
         }
         Ok(stats)
@@ -278,149 +323,124 @@ impl SearchCache {
         Ok(row)
     }
 
-    fn save_cursor(&self, session: &Session, c: &SessionCursor) -> CoreResult<()> {
-        self.conn.execute(
-            "INSERT INTO cached_sessions(table_name,chat_id,peer_uid,complete,newest_time,newest_seq,newest_msg_id,oldest_time,oldest_seq,oldest_msg_id) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) \
-             ON CONFLICT(table_name,chat_id) DO UPDATE SET peer_uid=excluded.peer_uid,complete=excluded.complete,\
-             newest_time=excluded.newest_time,newest_seq=excluded.newest_seq,newest_msg_id=excluded.newest_msg_id,\
-             oldest_time=excluded.oldest_time,oldest_seq=excluded.oldest_seq,oldest_msg_id=excluded.oldest_msg_id",
-            params![
-                session.id.table, session.id.chat_id, session.id.peer_uid, if c.complete { 1 } else { 0 },
-                c.newest_time, c.newest_seq, c.newest_msg_id,
-                c.oldest_time, c.oldest_seq, c.oldest_msg_id,
-            ],
-        ).map_err(CoreError::classify_sqlite)?;
-        Ok(())
-    }
-
-    fn insert_messages(&mut self, messages: &[Message]) -> CoreResult<usize> {
-        if messages.is_empty() {
-            return Ok(0);
-        }
-        let mut added = 0usize;
-        {
-            let tx = self
-                .conn
-                .transaction()
-                .map_err(CoreError::classify_sqlite)?;
-            for m in messages {
-                let text = message_plain_text(m);
-                let changed = tx.execute(
-                    "INSERT OR IGNORE INTO cached_messages(msg_id,table_name,chat_id,peer_uid,time,seq,sender_uid,sender_qq,sender_name,sender_card,is_self,text) \
-                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                    params![
-                        m.msg_id, m.session.table, m.session.chat_id, m.session.peer_uid,
-                        m.time, m.seq, m.sender_uid, m.sender_qq, m.sender_name, m.sender_card,
-                        if m.is_self { 1 } else { 0 }, text,
-                    ],
-                ).map_err(CoreError::classify_sqlite)?;
-                if changed > 0 {
-                    tx.execute(
-                        "INSERT INTO cached_messages_fts(rowid,text) VALUES(?1,?2)",
-                        params![m.msg_id, text],
-                    )
-                    .map_err(CoreError::classify_sqlite)?;
-                    added += 1;
-                }
-            }
-            tx.commit().map_err(CoreError::classify_sqlite)?;
-        }
+    /// 在同一事务中写入一页消息并保存游标：中断时不会出现“消息已写入但游标未前进”。
+    /// `upsert = true` 时已存在的消息若文本/发送者变化会被更新（含 FTS 索引）。
+    fn commit_page(
+        &mut self,
+        session: &Session,
+        messages: &[Message],
+        cursor: &SessionCursor,
+        upsert: bool,
+    ) -> CoreResult<usize> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(CoreError::classify_sqlite)?;
+        let added = write_messages(&tx, messages, upsert)?;
+        write_cursor(&tx, session, cursor)?;
+        tx.commit().map_err(CoreError::classify_sqlite)?;
         Ok(added)
     }
 
-    /// 返回 `(added, truncated, damaged)`。
+    fn save_cursor(&self, session: &Session, c: &SessionCursor) -> CoreResult<()> {
+        write_cursor(&self.conn, session, c)
+    }
+
     fn sync_session(
         &mut self,
         db: &NtDatabase,
         session: &Session,
         page_size: usize,
         budget: Option<usize>,
-    ) -> CoreResult<(usize, bool, bool)> {
-        let mut added = 0usize;
-        let mut damaged = false;
+    ) -> Result<SyncOutcome, SyncError> {
+        let mut out = SyncOutcome::default();
         let mut budget_left = budget;
-        let mut cursor = self.load_cursor(session)?;
+        let cursor = self.load_cursor(session).map_err(SyncError::Cache)?;
 
-        // 1) 已有完整缓存：只向新追加
-        if let Some(mut cur) = cursor.clone() {
-            if cur.complete {
-                let mut anchor = PageAnchor::After(Cursor {
-                    time: cur.newest_time,
-                    seq: cur.newest_seq,
-                    msg_id: cur.newest_msg_id,
-                });
-                let mut truncated = false;
-                loop {
-                    let want = match budget_left {
-                        Some(0) => {
-                            truncated = true;
-                            break;
-                        }
-                        Some(n) => page_size.min(n),
-                        None => page_size,
-                    };
-                    let page = db.fetch_page(session, anchor, want)?;
-                    damaged |= page.damaged;
-                    if page.messages.is_empty() {
-                        break;
-                    }
-                    let n = self.insert_messages(&page.messages)?;
-                    added += n;
-                    if let Some(b) = budget_left.as_mut() {
-                        *b = b.saturating_sub(n);
-                    }
-                    let last = page.messages.last().unwrap();
+        // 1) 已有完整缓存：校对最新窗口 + 向新追加
+        if let Some(mut cur) = cursor.clone().filter(|c| c.complete) {
+            // 1a) 校对最新窗口（不计入预算：只更新/补齐已存在区间）
+            let recent = db
+                .fetch_page(session, PageAnchor::Latest, RECENT_RESCAN)
+                .map_err(SyncError::Source)?;
+            out.damaged |= recent.damaged;
+            if let Some(last) = recent.messages.last() {
+                if cursor_after(last, &cur) {
                     cur.newest_time = last.time;
                     cur.newest_seq = last.seq;
                     cur.newest_msg_id = last.msg_id;
-                    if !page.has_more {
+                }
+            }
+            out.added += self
+                .commit_page(session, &recent.messages, &cur, true)
+                .map_err(SyncError::Cache)?;
+            if let Some(b) = budget_left.as_mut() {
+                *b = b.saturating_sub(out.added);
+            }
+
+            // 1b) 新消息超过校对窗口时继续向新追加
+            let mut anchor = PageAnchor::After(cur.newest());
+            loop {
+                let want = match budget_left {
+                    Some(0) => {
+                        out.truncated = true;
                         break;
                     }
-                    anchor = PageAnchor::After(Cursor {
-                        time: last.time,
-                        seq: last.seq,
-                        msg_id: last.msg_id,
-                    });
-                }
-                self.save_cursor(session, &cur)?;
-                return Ok((added, truncated, damaged));
-            }
-        }
-
-        // 2) 首次或未完成：需要向旧补齐
-        let mut cur = match cursor.take() {
-            Some(c) => c,
-            None => {
-                let want = match budget_left {
-                    Some(0) => return Ok((added, true, damaged)),
                     Some(n) => page_size.min(n),
                     None => page_size,
                 };
-                let page = db.fetch_page(session, PageAnchor::Latest, want)?;
-                damaged |= page.damaged;
-                if page.messages.is_empty() {
-                    let empty = SessionCursor {
-                        complete: true,
-                        newest_time: 0,
-                        newest_seq: 0,
-                        newest_msg_id: 0,
-                        oldest_time: 0,
-                        oldest_seq: 0,
-                        oldest_msg_id: 0,
-                    };
-                    self.save_cursor(session, &empty)?;
-                    return Ok((added, false, damaged));
-                }
-                let n = self.insert_messages(&page.messages)?;
-                added += n;
+                let page = db
+                    .fetch_page(session, anchor, want)
+                    .map_err(SyncError::Source)?;
+                out.damaged |= page.damaged;
+                let Some(last) = page.messages.last() else {
+                    break;
+                };
+                cur.newest_time = last.time;
+                cur.newest_seq = last.seq;
+                cur.newest_msg_id = last.msg_id;
+                let n = self
+                    .commit_page(session, &page.messages, &cur, false)
+                    .map_err(SyncError::Cache)?;
+                out.added += n;
                 if let Some(b) = budget_left.as_mut() {
                     *b = b.saturating_sub(n);
                 }
-                let newest = page.messages.last().unwrap();
-                let oldest = page.messages.first().unwrap();
+                if !page.has_more {
+                    break;
+                }
+                anchor = PageAnchor::After(cur.newest());
+            }
+            return Ok(out);
+        }
+
+        // 2) 首次或未完成：需要向旧补齐
+        let mut cur = match cursor {
+            Some(c) => c,
+            None => {
+                let want = match budget_left {
+                    Some(0) => {
+                        out.truncated = true;
+                        return Ok(out);
+                    }
+                    Some(n) => page_size.min(n),
+                    None => page_size,
+                };
+                let page = db
+                    .fetch_page(session, PageAnchor::Latest, want)
+                    .map_err(SyncError::Source)?;
+                out.damaged |= page.damaged;
+                let (Some(oldest), Some(newest)) = (page.messages.first(), page.messages.last())
+                else {
+                    // 空会话：只有在读取未受损时才认为“完成”，否则下次重试
+                    if !page.damaged {
+                        self.save_cursor(session, &SessionCursor::empty())
+                            .map_err(SyncError::Cache)?;
+                    }
+                    return Ok(out);
+                };
                 let c = SessionCursor {
-                    complete: !page.has_more,
+                    complete: !page.has_more && !page.damaged,
                     newest_time: newest.time,
                     newest_seq: newest.seq,
                     newest_msg_id: newest.msg_id,
@@ -428,57 +448,56 @@ impl SearchCache {
                     oldest_seq: oldest.seq,
                     oldest_msg_id: oldest.msg_id,
                 };
-                self.save_cursor(session, &c)?;
-                if c.complete {
-                    return Ok((added, false, damaged));
+                let n = self
+                    .commit_page(session, &page.messages, &c, false)
+                    .map_err(SyncError::Cache)?;
+                out.added += n;
+                if let Some(b) = budget_left.as_mut() {
+                    *b = b.saturating_sub(n);
                 }
-                if budget_left == Some(0) {
-                    return Ok((added, true, damaged));
+                if c.complete {
+                    return Ok(out);
                 }
                 c
             }
         };
 
-        if !cur.complete {
-            loop {
-                if budget_left == Some(0) {
-                    self.save_cursor(session, &cur)?;
-                    return Ok((added, true, damaged));
+        loop {
+            let want = match budget_left {
+                Some(0) => {
+                    out.truncated = true;
+                    return Ok(out);
                 }
-                let want = match budget_left {
-                    Some(n) => page_size.min(n),
-                    None => page_size,
-                };
-                let anchor = PageAnchor::Before(Cursor {
-                    time: cur.oldest_time,
-                    seq: cur.oldest_seq,
-                    msg_id: cur.oldest_msg_id,
-                });
-                let page = db.fetch_page(session, anchor, want)?;
-                damaged |= page.damaged;
-                if page.messages.is_empty() {
+                Some(n) => page_size.min(n),
+                None => page_size,
+            };
+            let page = db
+                .fetch_page(session, PageAnchor::Before(cur.oldest()), want)
+                .map_err(SyncError::Source)?;
+            out.damaged |= page.damaged;
+            let Some(oldest) = page.messages.first() else {
+                // 空页：若读取受损（坏页导致提前结束），保持未完成以便下次重试
+                if !page.damaged {
                     cur.complete = true;
-                    break;
+                    self.save_cursor(session, &cur).map_err(SyncError::Cache)?;
                 }
-                let n = self.insert_messages(&page.messages)?;
-                added += n;
-                if let Some(b) = budget_left.as_mut() {
-                    *b = b.saturating_sub(n);
-                }
-                let oldest = page.messages.first().unwrap();
-                cur.oldest_time = oldest.time;
-                cur.oldest_seq = oldest.seq;
-                cur.oldest_msg_id = oldest.msg_id;
-                if !page.has_more {
-                    cur.complete = true;
-                    break;
-                }
-                self.save_cursor(session, &cur)?;
+                return Ok(out);
+            };
+            cur.oldest_time = oldest.time;
+            cur.oldest_seq = oldest.seq;
+            cur.oldest_msg_id = oldest.msg_id;
+            cur.complete = !page.has_more && !page.damaged;
+            let n = self
+                .commit_page(session, &page.messages, &cur, false)
+                .map_err(SyncError::Cache)?;
+            out.added += n;
+            if let Some(b) = budget_left.as_mut() {
+                *b = b.saturating_sub(n);
             }
-            self.save_cursor(session, &cur)?;
+            if !page.has_more {
+                return Ok(out);
+            }
         }
-        let truncated = budget_left == Some(0) && !cur.complete;
-        Ok((added, truncated, damaged))
     }
 
     /// 搜索缓存；`limit` 默认 100（0 按 100 处理）。结果按时间/序号倒序（最新命中优先）。
@@ -563,6 +582,127 @@ impl SearchCache {
         }
         Ok(out)
     }
+}
+
+/// 单会话同步结果。
+#[derive(Debug, Default)]
+struct SyncOutcome {
+    added: usize,
+    truncated: bool,
+    damaged: bool,
+}
+
+/// 区分“主库读取失败”（跳过该会话）与“缓存库写入失败”（中止整个同步）。
+enum SyncError {
+    Source(CoreError),
+    Cache(CoreError),
+}
+
+impl SessionCursor {
+    fn empty() -> Self {
+        Self {
+            complete: true,
+            newest_time: 0,
+            newest_seq: 0,
+            newest_msg_id: 0,
+            oldest_time: 0,
+            oldest_seq: 0,
+            oldest_msg_id: 0,
+        }
+    }
+    fn newest(&self) -> Cursor {
+        Cursor {
+            time: self.newest_time,
+            seq: self.newest_seq,
+            msg_id: self.newest_msg_id,
+        }
+    }
+    fn oldest(&self) -> Cursor {
+        Cursor {
+            time: self.oldest_time,
+            seq: self.oldest_seq,
+            msg_id: self.oldest_msg_id,
+        }
+    }
+}
+
+/// 消息是否排在游标 newest 之后（与主库分页排序一致：time, seq, msg_id）。
+fn cursor_after(m: &Message, c: &SessionCursor) -> bool {
+    (m.time, m.seq, m.msg_id) > (c.newest_time, c.newest_seq, c.newest_msg_id)
+}
+
+fn write_cursor(conn: &Connection, session: &Session, c: &SessionCursor) -> CoreResult<()> {
+    conn.execute(
+        "INSERT INTO cached_sessions(table_name,chat_id,peer_uid,complete,newest_time,newest_seq,newest_msg_id,oldest_time,oldest_seq,oldest_msg_id) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) \
+         ON CONFLICT(table_name,chat_id) DO UPDATE SET peer_uid=excluded.peer_uid,complete=excluded.complete,\
+         newest_time=excluded.newest_time,newest_seq=excluded.newest_seq,newest_msg_id=excluded.newest_msg_id,\
+         oldest_time=excluded.oldest_time,oldest_seq=excluded.oldest_seq,oldest_msg_id=excluded.oldest_msg_id",
+        params![
+            session.id.table, session.id.chat_id, session.id.peer_uid, if c.complete { 1 } else { 0 },
+            c.newest_time, c.newest_seq, c.newest_msg_id,
+            c.oldest_time, c.oldest_seq, c.oldest_msg_id,
+        ],
+    ).map_err(CoreError::classify_sqlite)?;
+    Ok(())
+}
+
+/// 写入消息与 FTS 索引，返回新增条数。`upsert` 时同步更新已变化的文本/发送者。
+fn write_messages(conn: &Connection, messages: &[Message], upsert: bool) -> CoreResult<usize> {
+    let mut added = 0usize;
+    for m in messages {
+        let text = message_plain_text(m);
+        let existing: Option<(String, String, String)> = if upsert {
+            conn.query_row(
+                "SELECT text,sender_name,sender_card FROM cached_messages WHERE msg_id=?1",
+                params![m.msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(CoreError::classify_sqlite)?
+        } else {
+            None
+        };
+        if let Some((old_text, old_name, old_card)) = existing {
+            if old_text != text || old_name != m.sender_name || old_card != m.sender_card {
+                // external-content FTS：先用旧文本删除索引项，再写入新文本
+                conn.execute(
+                    "INSERT INTO cached_messages_fts(cached_messages_fts,rowid,text) VALUES('delete',?1,?2)",
+                    params![m.msg_id, old_text],
+                )
+                .map_err(CoreError::classify_sqlite)?;
+                conn.execute(
+                    "UPDATE cached_messages SET text=?2,sender_name=?3,sender_card=?4 WHERE msg_id=?1",
+                    params![m.msg_id, text, m.sender_name, m.sender_card],
+                )
+                .map_err(CoreError::classify_sqlite)?;
+                conn.execute(
+                    "INSERT INTO cached_messages_fts(rowid,text) VALUES(?1,?2)",
+                    params![m.msg_id, text],
+                )
+                .map_err(CoreError::classify_sqlite)?;
+            }
+            continue;
+        }
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO cached_messages(msg_id,table_name,chat_id,peer_uid,time,seq,sender_uid,sender_qq,sender_name,sender_card,is_self,text) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                m.msg_id, m.session.table, m.session.chat_id, m.session.peer_uid,
+                m.time, m.seq, m.sender_uid, m.sender_qq, m.sender_name, m.sender_card,
+                if m.is_self { 1 } else { 0 }, text,
+            ],
+        ).map_err(CoreError::classify_sqlite)?;
+        if changed > 0 {
+            conn.execute(
+                "INSERT INTO cached_messages_fts(rowid,text) VALUES(?1,?2)",
+                params![m.msg_id, text],
+            )
+            .map_err(CoreError::classify_sqlite)?;
+            added += 1;
+        }
+    }
+    Ok(added)
 }
 
 fn escape_like(s: &str) -> String {

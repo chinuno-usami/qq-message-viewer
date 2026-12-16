@@ -79,27 +79,38 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
     /// 跳过 group（已读到起始 tag 的后续内容），直到同字段号的结束 tag。
+    /// 迭代实现（显式栈）并限制嵌套深度，避免恶意数据导致栈溢出。
     fn skip_group(&mut self, group_number: u32) -> CoreResult<()> {
-        loop {
+        let mut stack: Vec<u32> = vec![group_number];
+        while let Some(&current) = stack.last() {
             if self.pos >= self.data.len() {
                 return Err(wire_err("group 未闭合"));
             }
             let tag = self.read_varint()?;
             let number = (tag >> 3) as u32;
             let wire = (tag & 7) as u8;
-            if wire == 4 {
-                if number == group_number {
-                    return Ok(());
+            match wire {
+                4 => {
+                    if number != current {
+                        return Err(wire_err("group 结束字段号不匹配"));
+                    }
+                    stack.pop();
                 }
-                return Err(wire_err("group 结束字段号不匹配"));
-            } else if wire == 3 {
-                self.skip_group(number)?;
-            } else {
-                self.skip(wire)?;
+                3 => {
+                    if stack.len() >= MAX_GROUP_DEPTH {
+                        return Err(wire_err("group 嵌套过深"));
+                    }
+                    stack.push(number);
+                }
+                _ => self.skip(wire)?,
             }
         }
+        Ok(())
     }
 }
+/// group 最大嵌套深度（QQ 实际数据不使用 group，仅做容错跳过）。
+const MAX_GROUP_DEPTH: usize = 32;
+
 fn wire_err(m: &str) -> CoreError {
     CoreError::InvalidWire(m.to_string())
 }
@@ -171,6 +182,17 @@ mod tests {
         // field 5 group { field 1 varint 7 } field 1 varint 9
         let data = [0x2bu8, 0x08, 0x07, 0x2c, 0x08, 0x09];
         let f = parse_fields(&data).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].varint_value, 9);
+    }
+    #[test]
+    fn deeply_nested_group_is_error_not_stack_overflow() {
+        // 100 万层 field 1 group start（0x0B）
+        let data = vec![0x0Bu8; 1_000_000];
+        assert!(parse_fields(&data).is_err());
+        // 合法的浅嵌套仍可跳过：group5{ group6{ } } field1=9
+        let ok = [0x2bu8, 0x33, 0x34, 0x2c, 0x08, 0x09];
+        let f = parse_fields(&ok).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].varint_value, 9);
     }

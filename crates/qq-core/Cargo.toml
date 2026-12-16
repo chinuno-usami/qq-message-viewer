@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description.workspace = true
 
+[features]
+default = []
+# 静态链接内置 SQLite（含 FTS5 trigram，需 SQLite >= 3.34）。Windows 始终 bundled；
+# Linux 发布包用此 feature 避免依赖目标机系统 libsqlite3 版本。
+bundled-sqlite = ["rusqlite/bundled"]
+
 [dependencies]
 aes = "0.8"
 sha1 = "0.10"

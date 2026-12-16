@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -14,7 +17,7 @@ jobs:
     name: Linux (core + CLI + GPUI viewer)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install system dependencies
         run: |
@@ -29,25 +32,30 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Clippy (workspace + GPUI viewer)
+        run: |
+          cargo clippy --workspace --all-targets --locked
+          cargo clippy -p qq-ui --features gpui --all-targets --locked
+
       - name: Test workspace (state/core/cli)
         run: cargo test --workspace --locked
 
-      - name: Build CLI (release)
-        run: cargo build --release --locked -p qq-cli
+      - name: Build CLI (release, bundled SQLite)
+        run: cargo build --release --locked -p qq-cli --features bundled-sqlite
 
-      - name: Build GPUI viewer (release)
-        run: cargo build --release --locked -p qq-ui --features gpui
+      - name: Build GPUI viewer (release, bundled SQLite)
+        run: cargo build --release --locked -p qq-ui --features gpui,bundled-sqlite
 
       - name: Package Linux portable
         run: bash scripts/package-linux.sh
 
       - name: Upload Linux viewer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: qq-viewer-linux-x64
           path: dist/qq-viewer-linux-x64.tar.gz
@@ -60,12 +68,12 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust toolchain (MSVC)
         uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Test workspace
         run: cargo test --workspace --locked
@@ -80,7 +88,7 @@ jobs:
         run: pwsh scripts/package-windows.ps1
 
       - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: qq-viewer-windows-x64
           path: dist/qq-viewer-windows-x64.zip

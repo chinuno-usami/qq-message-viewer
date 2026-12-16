@@ -31,6 +31,8 @@ fn path_priority(path: &Path) -> Priority {
 #[derive(Debug, Clone, Default)]
 pub struct MediaIndex {
     root: Option<PathBuf>,
+    /// root 的规范化路径（用于包含性校验，防止消息内路径逃逸到 nt_data 之外）。
+    canonical_root: Option<PathBuf>,
     /// 小写文件名 (含扩展名) → 最佳路径
     by_name: HashMap<String, (Priority, PathBuf)>,
     /// 小写 stem (去扩展名，及 '_' 前缀 md5) → 最佳路径
@@ -42,6 +44,7 @@ impl MediaIndex {
     pub fn build(root: &Path) -> Self {
         let mut idx = Self {
             root: Some(root.to_path_buf()),
+            canonical_root: root.canonicalize().ok(),
             ..Default::default()
         };
         if root.is_dir() {
@@ -96,40 +99,52 @@ impl MediaIndex {
     }
 
     /// 把消息里的 Windows 路径映射到当前 nt_data 根目录。
+    ///
+    /// 安全：`raw` 来自消息内容（不可信）。只返回规范化后位于 nt_data 根目录内的文件；
+    /// 未配置根目录时不解析任何原始路径，避免导出时嵌入任意本地文件。
     pub fn resolve_raw_path(&self, raw: &str) -> Option<PathBuf> {
         let raw = raw.trim();
         if raw.is_empty() {
             return None;
         }
+        let root = self.root.as_ref()?;
         // 去掉 QQ 的 NTOSFull 前缀
         let cleaned = raw.strip_prefix("::NTOSFull::").unwrap_or(raw);
-        let direct = PathBuf::from(cleaned);
-        if direct.is_file() {
-            return Some(direct);
+        // 本机直接可用的绝对路径（同机查看）：必须落在 nt_data 根目录内
+        if let Some(p) = self.contained_file(Path::new(cleaned)) {
+            return Some(p);
         }
         let normalized = cleaned.replace('\\', "/");
-        let lower = normalized.to_lowercase();
+        // ASCII 小写保持字节长度不变，偏移可安全用于切片 normalized
+        let lower = normalized.to_ascii_lowercase();
         let filename = normalized.rsplit('/').next().unwrap_or(&normalized);
         // 直接尝试 nt_data 之后的相对路径
         if let Some(pos) = lower.find("nt_data/") {
             let rel = &normalized[pos + "nt_data/".len()..];
-            if let Some(root) = &self.root {
-                let p = root.join(rel);
-                if p.is_file() {
+            if let Some(rel) = sanitize_relative(rel) {
+                if let Some(p) = self.contained_file(&root.join(rel)) {
                     return Some(p);
                 }
-                // 逐段大小写不敏感匹配（简化：用索引按文件名找）
             }
         }
-        if let Some(root) = &self.root {
-            if let Some(p) = self.by_name.get(&filename.to_lowercase()) {
-                let candidate = p.1.clone();
-                if candidate.starts_with(root) {
-                    return Some(candidate);
-                }
+        if let Some(p) = self.by_name.get(&filename.to_lowercase()) {
+            let candidate = p.1.clone();
+            if candidate.starts_with(root) {
+                return Some(candidate);
             }
         }
         None
+    }
+
+    /// 若 `p` 是位于 nt_data 根目录内的普通文件，返回原始路径。
+    fn contained_file(&self, p: &Path) -> Option<PathBuf> {
+        let croot = self.canonical_root.as_ref()?;
+        let canon = p.canonicalize().ok()?;
+        if canon.starts_with(croot) && canon.is_file() {
+            Some(p.to_path_buf())
+        } else {
+            None
+        }
     }
 
     pub fn find_by_md5(&self, md5: &str) -> Option<PathBuf> {
@@ -172,6 +187,24 @@ impl MediaIndex {
         raw.and_then(|r| self.resolve_raw_path(r))
             .or_else(|| self.find_by_md5(md5))
             .or_else(|| self.find_by_name(name))
+    }
+}
+
+/// 校验并规范化来自消息的相对路径：拒绝绝对路径、盘符、`..` 等逃逸成分。
+fn sanitize_relative(rel: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in rel.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => return None,
+            p if p.contains(':') => return None, // 盘符 / ADS
+            p => out.push(p),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
     }
 }
 
@@ -273,5 +306,35 @@ mod tests {
         // Windows 大小写不敏感且允许混合分隔符，直接比较规范化后的路径。
         assert_eq!(resolved.canonicalize().ok(), file.canonicalize().ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_paths_outside_root() {
+        let base = std::env::temp_dir().join(format!("qq-media-escape-{}", std::process::id()));
+        let root = base.join("nt_data");
+        let _ = std::fs::create_dir_all(root.join("Pic"));
+        let inside = root.join("Pic/ok.png");
+        let outside = base.join("secret.png");
+        let _ = std::fs::write(&inside, b"x");
+        let _ = std::fs::write(&outside, b"x");
+        let idx = MediaIndex::build(&root);
+
+        // 根目录外的绝对路径
+        assert_eq!(idx.resolve_raw_path(&outside.to_string_lossy()), None);
+        // nt_data/../ 逃逸
+        assert_eq!(idx.resolve_raw_path(r"C:\x\nt_data\..\secret.png"), None);
+        // nt_data// 拼出绝对路径
+        let abs_rel = format!("C:/x/nt_data/{}", outside.to_string_lossy());
+        assert_eq!(idx.resolve_raw_path(&abs_rel), None);
+        // 根目录内的绝对路径仍可用
+        assert!(idx.resolve_raw_path(&inside.to_string_lossy()).is_some());
+        // 非 ASCII 大小写变化字符不 panic
+        assert_eq!(idx.resolve_raw_path("İİİ/NT_DATA/İİ/x.png"), None);
+        // 未配置根目录时不解析任何原始路径
+        assert_eq!(
+            MediaIndex::default().resolve_raw_path(&inside.to_string_lossy()),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

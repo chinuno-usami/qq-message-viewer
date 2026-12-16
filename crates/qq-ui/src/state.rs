@@ -14,6 +14,23 @@ use qq_core::search_cache::{
     CacheBuildOptions, CacheBuildStats, CacheSearchFilter, CachedMessage, SearchCache,
 };
 
+/// 当前会话内存中最多保留的消息条数；超出后丢弃远端，滚动到边界可再加载。
+pub const MAX_LOADED_MESSAGES: usize = 5000;
+
+/// 导出会话到 HTML / MHTML（可在后台线程调用）。
+pub fn export_to_file(
+    path: &Path,
+    session: &Session,
+    messages: &[Message],
+    mhtml: bool,
+) -> CoreResult<()> {
+    if mhtml {
+        export_mhtml_file(path, session, messages)
+    } else {
+        export_html_file(path, session, messages)
+    }
+}
+
 /// 精确跳转/时间跳转的后台查询结果。
 pub enum JumpTarget {
     /// 按 msg_id 精确命中（附 has_more_newer）。
@@ -47,6 +64,8 @@ pub struct UiState {
     /// 可选的本地 FTS5 搜索缓存（由上层按路径打开/同步）
     pub search_cache: Option<SearchCache>,
     pub cache_results: Vec<CachedMessage>,
+    /// 已加载消息的媒体定位版本；每次对已加载消息重新应用索引时递增（供 UI 失效缓存）
+    pub media_rev: u64,
 }
 
 impl Default for UiState {
@@ -73,6 +92,7 @@ impl Default for UiState {
             stats: None,
             search_cache: None,
             cache_results: Vec::new(),
+            media_rev: 0,
         }
     }
 }
@@ -311,7 +331,9 @@ impl UiState {
         let added = page.messages.len();
         self.has_more_older = page.has_more;
         self.damaged |= page.damaged;
-        let existing: HashSet<i64> = self.messages.iter().map(|m| m.msg_id).collect();
+        // 新页只可能与当前头部重叠：只对边界附近去重，避免每次全量建集合
+        let window = (added * 2).max(64).min(self.messages.len());
+        let existing: HashSet<i64> = self.messages[..window].iter().map(|m| m.msg_id).collect();
         let older: Vec<Message> = page
             .messages
             .into_iter()
@@ -321,6 +343,11 @@ impl UiState {
             let current = std::mem::take(&mut self.messages);
             self.messages = older;
             self.messages.extend(current);
+        }
+        // 窗口化：超过上限时丢弃最新一端（可再通过“加载更新”取回）
+        if self.messages.len() > MAX_LOADED_MESSAGES {
+            self.messages.truncate(MAX_LOADED_MESSAGES);
+            self.has_more_newer = true;
         }
         self.status = format!("已加载更早消息 +{}（共 {} 条）", added, self.messages.len());
         added
@@ -362,11 +389,22 @@ impl UiState {
         let added = page.messages.len();
         self.has_more_newer = page.has_more && added > 0;
         self.damaged |= page.damaged;
-        let existing: HashSet<i64> = self.messages.iter().map(|m| m.msg_id).collect();
+        let len = self.messages.len();
+        let window = (added * 2).max(64).min(len);
+        let existing: HashSet<i64> = self.messages[len - window..]
+            .iter()
+            .map(|m| m.msg_id)
+            .collect();
         for m in page.messages {
             if !existing.contains(&m.msg_id) {
                 self.messages.push(m);
             }
+        }
+        // 窗口化：超过上限时丢弃最旧一端（可再通过“加载更早”取回）
+        if self.messages.len() > MAX_LOADED_MESSAGES {
+            let drop_n = self.messages.len() - MAX_LOADED_MESSAGES;
+            self.messages.drain(..drop_n);
+            self.has_more_older = true;
         }
         self.status = format!("已加载更新消息 +{}（共 {} 条）", added, self.messages.len());
         added
@@ -669,6 +707,7 @@ impl UiState {
         let Some(idx) = self.media_index.as_ref() else {
             return;
         };
+        self.media_rev = self.media_rev.wrapping_add(1);
         for m in self.messages.iter_mut() {
             apply_media_index(m, idx);
         }
@@ -724,15 +763,17 @@ impl UiState {
     }
 
     pub fn export_html(&self, path: &Path, mhtml: bool) -> CoreResult<()> {
+        let (session, messages) = self.export_snapshot()?;
+        export_to_file(path, &session, &messages, mhtml)
+    }
+
+    /// 为后台导出拷贝当前会话与已加载消息（避免在 UI 线程做文件 IO）。
+    pub fn export_snapshot(&self) -> CoreResult<(Session, Vec<Message>)> {
         let session = self
             .selected
-            .as_ref()
+            .clone()
             .ok_or_else(|| qq_core::error::CoreError::NotNtDatabase("未选择会话".into()))?;
-        if mhtml {
-            export_mhtml_file(path, session, &self.messages)
-        } else {
-            export_html_file(path, session, &self.messages)
-        }
+        Ok((session, self.messages.clone()))
     }
 
     fn apply_media(&self, messages: &mut [Message]) {
