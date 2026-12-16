@@ -47,6 +47,24 @@ pub fn html_escape(s: &str) -> String {
     out
 }
 
+fn html_md5_meta(md5: &str) -> String {
+    let md5 = md5.trim();
+    if md5.is_empty() {
+        String::new()
+    } else {
+        format!("md5={}", html_escape(md5))
+    }
+}
+
+fn html_join_meta(parts: &[String]) -> String {
+    parts
+        .iter()
+        .filter(|p| !p.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 struct Resource {
     cid: String,
     mime: String,
@@ -170,13 +188,12 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
                         continue;
                     }
                 }
+                let meta = html_join_meta(&[format!("{}x{}", width, height), html_md5_meta(md5)]);
                 let _ = write!(
                     out,
-                    "<div class=\"placeholder\">[图片 {} {}x{} md5={}]</div>",
+                    "<div class=\"placeholder\">[图片 {} {}]</div>",
                     html_escape(file_name),
-                    width,
-                    height,
-                    html_escape(md5)
+                    meta
                 );
             }
             Segment::File {
@@ -186,9 +203,17 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
                 local_path,
                 ..
             } => {
-                let _ = write!(out, "<div class=\"card\"><b>文件</b> {} <span class=\"meta\">{} bytes · md5={}</span>{}</div>",
-                    html_escape(name), size, html_escape(md5),
-                    local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
+                let meta = html_join_meta(&[format!("{size} bytes"), html_md5_meta(md5)]);
+                let _ = write!(
+                    out,
+                    "<div class=\"card\"><b>文件</b> {} <span class=\"meta\">{}</span>{}</div>",
+                    html_escape(name),
+                    meta,
+                    local_path
+                        .as_ref()
+                        .map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p)))
+                        .unwrap_or_default()
+                );
             }
             Segment::Voice {
                 md5,
@@ -197,11 +222,22 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
                 local_path,
                 ..
             } => {
-                let _ = write!(out, "<div class=\"card\"><b>语音</b> {} <span class=\"meta\">{} · md5={}</span>{}</div>",
+                let meta = html_join_meta(&[
+                    duration_ms
+                        .map(|d| format!("{:.1}s", d as f64 / 1000.0))
+                        .unwrap_or_default(),
+                    html_md5_meta(md5),
+                ]);
+                let _ = write!(
+                    out,
+                    "<div class=\"card\"><b>语音</b> {} <span class=\"meta\">{}</span>{}</div>",
                     html_escape(file_name),
-                    duration_ms.map(|d| format!("{:.1}s", d as f64 / 1000.0)).unwrap_or_default(),
-                    html_escape(md5),
-                    local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
+                    meta,
+                    local_path
+                        .as_ref()
+                        .map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p)))
+                        .unwrap_or_default()
+                );
             }
             Segment::Video {
                 file_name,
@@ -212,9 +248,21 @@ fn render_segments(mode: &mut MediaMode<'_>, segs: &[Segment], out: &mut String)
                 local_path,
                 ..
             } => {
-                let _ = write!(out, "<div class=\"card\"><b>视频</b> {} <span class=\"meta\">{}x{} · {}s · md5={}</span>{}</div>",
-                    html_escape(file_name), width, height, duration.unwrap_or(0), html_escape(md5),
-                    local_path.as_ref().map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p))).unwrap_or_default());
+                let meta = html_join_meta(&[
+                    format!("{width}x{height}"),
+                    format!("{}s", duration.unwrap_or(0)),
+                    html_md5_meta(md5),
+                ]);
+                let _ = write!(
+                    out,
+                    "<div class=\"card\"><b>视频</b> {} <span class=\"meta\">{}</span>{}</div>",
+                    html_escape(file_name),
+                    meta,
+                    local_path
+                        .as_ref()
+                        .map(|p| format!("<div class=\"meta\">{}</div>", html_escape(p)))
+                        .unwrap_or_default()
+                );
             }
             Segment::Face { id, text } => {
                 let _ = write!(

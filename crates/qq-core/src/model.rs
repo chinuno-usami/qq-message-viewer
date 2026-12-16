@@ -148,6 +148,8 @@ pub enum Segment {
         size: i64,
         local_path: Option<String>,
         raw_local_path: Option<String>,
+        /// 文件缩略图（QQ 常以文件 MD5 命名的图片缓存）
+        thumb_path: Option<String>,
     },
     Voice {
         md5: String,

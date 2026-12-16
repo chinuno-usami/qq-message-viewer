@@ -13,16 +13,17 @@ use std::sync::{Arc, Mutex};
 use chrono::{Local, TimeZone};
 use gpui::prelude::{FluentBuilder as _, *};
 use gpui::{
-    div, img, px, rgb, size, uniform_list, AnyElement, App, Bounds, ClickEvent, ClipboardItem,
-    Context, Entity, ExternalPaths, FontWeight, Image, ImageFormat, IntoElement, ObjectFit, Pixels,
-    Render, ScrollStrategy, Size, Subscription, TextStyleRefinement, WhiteSpace, Window,
-    WindowBounds, WindowOptions,
+    div, img, point, px, rgb, size, uniform_list, AnyElement, App, Bounds, ClickEvent,
+    ClipboardItem, Context, Entity, ExternalPaths, FontWeight, Image, ImageFormat, IntoElement,
+    ObjectFit, Pixels, Render, ScrollStrategy, Size, Subscription, TextStyleRefinement, WhiteSpace,
+    Window, WindowBounds, WindowOptions,
 };
 use gpui_base::SelectableText;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::TextView;
 use gpui_component::{
     v_virtual_list, Disableable as _, Root, Sizable as _, VirtualListScrollHandle,
@@ -213,6 +214,41 @@ fn human_size(n: i64) -> String {
     format!("{:.2} GB", mb / 1024.0)
 }
 
+fn md5_and_path(md5: &str, path: Option<&str>) -> String {
+    let md5 = md5.trim();
+    let path = path.filter(|p| !p.is_empty());
+    match (md5.is_empty(), path) {
+        (true, None) => String::new(),
+        (false, None) => format!("md5={md5}"),
+        (true, Some(path)) => path.to_string(),
+        (false, Some(path)) => format!("md5={md5} · {path}"),
+    }
+}
+
+fn file_meta(size: i64, md5: &str) -> String {
+    let size = human_size(size);
+    let md5 = md5.trim();
+    if md5.is_empty() {
+        size
+    } else {
+        format!("{size} · md5={md5}")
+    }
+}
+
+fn image_placeholder_label(file_name: &str, width: i64, height: i64, md5: &str) -> String {
+    let name = if file_name.is_empty() {
+        "(未命名)"
+    } else {
+        file_name
+    };
+    let md5 = md5.trim();
+    if md5.is_empty() {
+        format!("[图片] {name} · {width}x{height}")
+    } else {
+        format!("[图片] {name} · {width}x{height} · md5={md5}")
+    }
+}
+
 fn kind_label(kind: SessionKind) -> &'static str {
     match kind {
         SessionKind::C2c => "私聊",
@@ -297,8 +333,14 @@ struct OpenRequest {
 
 /// 后台预检结果：决定直接打开还是弹出密钥窗口。
 enum OpenPrep {
-    Open(Option<Passphrase>),
-    NeedKey(Option<String>),
+    Open {
+        key: Option<Passphrase>,
+        notice: Option<String>,
+    },
+    NeedKey {
+        error: Option<String>,
+        saved_matches_path: bool,
+    },
 }
 
 /// 后台打开数据库成功后的结果（含可选的已有搜索缓存）。
@@ -343,6 +385,54 @@ fn read_key_candidates(path: &Path) -> Option<String> {
     None
 }
 
+/// 校验候选密钥能否真正解开数据库（只读查询 sqlite_master，不扫描消息表）。
+fn validate_database_key(path: &Path, key: &Passphrase) -> CoreResult<()> {
+    let _conn = qq_core::nt_sqlcipher::open_database_connection(path, Some(key))?;
+    Ok(())
+}
+
+/// 在自动密钥来源（已保存密钥、.ntqq_key）中选出能解开当前数据库的密钥。
+///
+/// 不能拿到第一个候选就直接打开：例如存在陈旧的 `.ntqq_key` 时，
+/// 它会掩盖可用的已保存密钥，导致明明记住了密钥仍反复弹窗。
+fn choose_auto_key(
+    saved: CoreResult<Option<Passphrase>>,
+    candidate_text: Option<String>,
+    mut validate: impl FnMut(&Passphrase) -> CoreResult<()>,
+) -> (Option<Passphrase>, Option<String>) {
+    let mut errors = Vec::new();
+    let mut keys = Vec::new();
+    match saved {
+        Ok(Some(k)) => keys.push(k),
+        Ok(None) => {}
+        Err(e) => errors.push(format!("读取已保存密钥失败: {e}")),
+    }
+    if let Some(mut text) = candidate_text {
+        let parsed = Passphrase::from_input(text.trim());
+        zeroize::Zeroize::zeroize(&mut text);
+        match parsed {
+            Ok(k) => keys.push(k),
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    for key in &keys {
+        match validate(key) {
+            Ok(()) => return (Some(key.clone()), None),
+            Err(e) if e.is_wrong_key() => errors.push(e.to_string()),
+            // 非密钥错误（如数据库损坏）交给真正的打开流程报告，避免误报成密钥错误
+            Err(_) => return (Some(key.clone()), None),
+        }
+    }
+    (
+        None,
+        if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("；"))
+        },
+    )
+}
+
 fn infer_nt_data(db_path: &Path) -> Option<PathBuf> {
     let dir = db_path.parent()?;
     for name in ["nt_data", "nt_data/nt_data"] {
@@ -385,6 +475,41 @@ fn parse_timestamp_input(text: &str) -> Option<i64> {
         }
     }
     None
+}
+
+/// 分页加载前记录的消息视图锚点：保持当前正在查看的消息不跳动。
+#[derive(Clone, Copy)]
+struct MessageScrollAnchor {
+    msg_id: i64,
+    intra: f32,
+}
+
+/// 计算锚点恢复后的滚动像素偏移。
+///
+/// 找不到原消息时按加载方向选择最近的一端，避免用旧 index 随机落到别的消息。
+/// `missing_to_top=false` 返回最后一行起点，真正贴底依赖 VirtualList 对越界偏移的 clamp。
+fn message_scroll_anchor_offset(
+    anchor: MessageScrollAnchor,
+    msg_ids: &[i64],
+    row_heights: &[f32],
+    missing_to_top: bool,
+) -> Option<f32> {
+    if msg_ids.is_empty() {
+        return None;
+    }
+    let (ix, intra) = match msg_ids.iter().position(|id| *id == anchor.msg_id) {
+        Some(ix) => (ix, anchor.intra.max(0.0)),
+        None if missing_to_top => (0, 0.0),
+        None => (msg_ids.len() - 1, 0.0),
+    };
+    let mut y = 0.0f32;
+    for height in row_heights.iter().take(ix.min(row_heights.len())) {
+        y += height.max(1.0);
+    }
+    if ix < msg_ids.len() && msg_ids[ix] == anchor.msg_id {
+        y += intra;
+    }
+    Some(y)
 }
 
 /// 消息高度估算缓存键：消息列表边界/长度、媒体显示开关与媒体定位版本任一变化即重算。
@@ -450,7 +575,9 @@ fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     None
 }
 
-fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+fn reveal_in_file_manager(input_path: &Path) -> std::io::Result<()> {
+    // 入参是媒体索引解析出的真实文件系统路径；保留原始 OsStr，避免非 UTF-8 文件名损坏或误 trim 合法空格。
+    let path = input_path;
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -502,15 +629,31 @@ fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
             let mut cmd = std::process::Command::new("explorer.exe");
             cmd.raw_arg(format!("/select,\"{}\"", target.display()));
             cmd.spawn().map(|_| ())
-        } else {
+        } else if target.is_dir() {
             std::process::Command::new("explorer.exe")
                 .arg(&target)
                 .spawn()
                 .map(|_| ())
+        } else if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
+            std::process::Command::new("explorer.exe")
+                .arg(parent)
+                .spawn()
+                .map(|_| ())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("路径不存在: {}", target.display()),
+            ))
         }
     }
     #[cfg(target_os = "macos")]
     {
+        if !path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("路径不存在: {}", path.display()),
+            ));
+        }
         std::process::Command::new("open")
             .arg("-R")
             .arg(path)
@@ -521,8 +664,15 @@ fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
     {
         let target = if path.is_dir() {
             path
-        } else {
+        } else if path.is_file() {
             path.parent().unwrap_or(path)
+        } else if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            parent
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("路径不存在: {}", path.display()),
+            ));
         };
         std::process::Command::new("xdg-open")
             .arg(target)
@@ -1495,17 +1645,7 @@ fn estimate_cached_segment_height(
             if show_media && local_path.is_some() {
                 164.0
             } else {
-                let label = format!(
-                    "[图片] {} · {}x{} · md5={}",
-                    if file_name.is_empty() {
-                        "(未命名)"
-                    } else {
-                        file_name.as_str()
-                    },
-                    width,
-                    height,
-                    md5
-                );
+                let label = image_placeholder_label(file_name, *width, *height, md5);
                 estimated_text_height(&label, 30, 17.0) + 14.0
             }
         }
@@ -1640,6 +1780,7 @@ fn estimate_cached_segment_height(
             size,
             local_path,
             raw_local_path,
+            thumb_path,
         } => {
             let title = format!(
                 "[文件] {}",
@@ -1649,10 +1790,13 @@ fn estimate_cached_segment_height(
                     name.as_str()
                 }
             );
-            let meta = format!("{} · md5={}", human_size(*size), md5);
+            let meta = file_meta(*size, md5);
             let mut h = estimated_text_height(&title, 26, 19.0)
                 + estimated_text_height(&meta, 30, 17.0)
                 + 24.0;
+            if show_media && thumb_path.is_some() {
+                h += 136.0;
+            }
             if let Some(p) = local_path.as_ref().or(raw_local_path.as_ref()) {
                 h += estimated_text_height(p, 30, 17.0) + 42.0;
             }
@@ -1675,14 +1819,7 @@ fn estimate_cached_segment_height(
                     .map(|d| format!("{:.1}s", d as f64 / 1000.0))
                     .unwrap_or_default()
             );
-            let meta = format!(
-                "md5={}{}",
-                md5,
-                local_path
-                    .as_ref()
-                    .map(|p| format!(" · {p}"))
-                    .unwrap_or_default()
-            );
+            let meta = md5_and_path(md5, local_path.as_deref());
             estimated_text_height(&title, 26, 19.0)
                 + estimated_text_height(&meta, 30, 17.0)
                 + if local_path.is_some() { 46.0 } else { 8.0 }
@@ -1709,14 +1846,7 @@ fn estimate_cached_segment_height(
                 height,
                 duration.unwrap_or(0)
             );
-            let meta = format!(
-                "md5={}{}",
-                md5,
-                local_path
-                    .as_ref()
-                    .map(|p| format!(" · {p}"))
-                    .unwrap_or_default()
-            );
+            let meta = md5_and_path(md5, local_path.as_deref());
             let mut h = estimated_text_height(&title, 26, 19.0)
                 + estimated_text_height(&meta, 30, 17.0)
                 + 24.0;
@@ -1814,17 +1944,7 @@ fn estimate_message_height(
                 if exists {
                     158.0
                 } else {
-                    let label = format!(
-                        "[图片] {} · {}x{} · md5={}",
-                        if file_name.is_empty() {
-                            "(未命名)"
-                        } else {
-                            file_name.as_str()
-                        },
-                        width,
-                        height,
-                        md5
-                    );
+                    let label = image_placeholder_label(file_name, *width, *height, md5);
                     estimated_text_height(&label, 34, 17.0) + 12.0
                 }
             }
@@ -1928,6 +2048,7 @@ fn estimate_message_height(
                 size,
                 local_path,
                 raw_local_path,
+                thumb_path,
             } => {
                 let title = format!(
                     "[文件] {}",
@@ -1937,10 +2058,13 @@ fn estimate_message_height(
                         name.as_str()
                     }
                 );
-                let meta = format!("{} · md5={}", human_size(*size), md5);
+                let meta = file_meta(*size, md5);
                 let mut card_h = estimated_text_height(&title, 28, 19.0)
                     + estimated_text_height(&meta, 36, 17.0)
                     + 18.0;
+                if show_media && thumb_path.is_some() {
+                    card_h += 136.0;
+                }
                 if let Some(p) = local_path.as_ref().or(raw_local_path.as_ref()) {
                     card_h += estimated_text_height(p, 36, 17.0) + 40.0;
                 }
@@ -1963,14 +2087,7 @@ fn estimate_message_height(
                         .map(|d| format!("{:.1}s", d as f64 / 1000.0))
                         .unwrap_or_default()
                 );
-                let meta = format!(
-                    "md5={}{}",
-                    md5,
-                    local_path
-                        .as_ref()
-                        .map(|p| format!(" · {}", p))
-                        .unwrap_or_default()
-                );
+                let meta = md5_and_path(md5, local_path.as_deref());
                 let mut card_h = estimated_text_height(&title, 28, 19.0)
                     + estimated_text_height(&meta, 34, 17.0);
                 if local_path.is_some() {
@@ -2003,11 +2120,7 @@ fn estimate_message_height(
                     duration.unwrap_or(0)
                 );
                 let path_text = local_path.as_ref().or(raw_local_path.as_ref());
-                let meta = format!(
-                    "md5={}{}",
-                    md5,
-                    path_text.map(|p| format!(" · {}", p)).unwrap_or_default()
-                );
+                let meta = md5_and_path(md5, path_text.map(|p| p.as_str()));
                 let mut card_h = estimated_text_height(&title, 28, 19.0)
                     + estimated_text_height(&meta, 34, 17.0)
                     + 10.0;
@@ -2107,6 +2220,8 @@ pub struct ViewerApp {
     pending_open: Option<(PathBuf, Option<Passphrase>, Option<PathBuf>)>,
     pending_key_path: Option<PathBuf>,
     pending_key_nt_data: Option<PathBuf>,
+    /// 已保存密钥记录是否绑定到本次待打开的数据库（后台读取结果，避免 UI 线程读文件）
+    pending_key_saved_matches: bool,
 
     show_key_dialog: bool,
     show_hot_wal_dialog: bool,
@@ -2148,6 +2263,10 @@ pub struct ViewerApp {
     voice_decode_seq: u64,
     voice_child: Option<Arc<Mutex<std::process::Child>>>,
     message_scroll: VirtualListScrollHandle,
+    /// 分页加载后待恢复的视图锚点（下一次渲染应用，并在下一帧渲染前再次校正以覆盖延迟滚动）
+    pending_scroll_anchor: Option<(MessageScrollAnchor, bool)>,
+    /// 分页锚点代际：导航/新锚点/清除时递增，next_frame 回调只在代际一致时应用
+    scroll_anchor_seq: u64,
     show_search_results: bool,
     ignore_hot_wal: bool,
     searching: bool,
@@ -2235,9 +2354,11 @@ impl ViewerApp {
             pending_open: None,
             pending_key_path: None,
             pending_key_nt_data: None,
+            pending_key_saved_matches: false,
             show_key_dialog: false,
             show_hot_wal_dialog: false,
             key_dialog_error: None,
+            // 打开密钥窗口时按当前数据库路径决定默认值，避免别的库已保存密钥时误覆盖
             remember_key: false,
             remember_key_touched: false,
             extracting_key: false,
@@ -2267,6 +2388,8 @@ impl ViewerApp {
             voice_decode_seq: 0,
             voice_child: None,
             message_scroll: VirtualListScrollHandle::new(),
+            pending_scroll_anchor: None,
+            scroll_anchor_seq: 0,
             show_search_results: false,
             ignore_hot_wal: false,
             searching: false,
@@ -2317,7 +2440,11 @@ impl ViewerApp {
     /// nt_data 推断全部在后台完成；主线程只根据预检结果决定直接打开或弹出密钥窗口。
     fn open_database(&mut self, req: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
         self.state.error = None;
+        self.clear_pending_scroll_anchor();
+        self.pending_key_saved_matches = false;
         self.show_hot_wal_dialog = false;
+        self.save_key_on_success = false;
+        self.pending_notice = None;
         self.loading_text = Some("正在检查数据库…".into());
         // 新一轮打开：使在途的打开/预检结果失效（start_open_with_options 会再次递增）
         self.open_seq = self.open_seq.wrapping_add(1);
@@ -2333,7 +2460,13 @@ impl ViewerApp {
                     .flatten()
             });
             if is_plain_sqlite(&req.path) {
-                return Ok((nt_data, OpenPrep::Open(None)));
+                return Ok((
+                    nt_data,
+                    OpenPrep::Open {
+                        key: None,
+                        notice: None,
+                    },
+                ));
             }
             let mut key_text = req.key_text.clone();
             if key_text.is_none() {
@@ -2343,31 +2476,74 @@ impl ViewerApp {
                         Err(e) => {
                             return Ok((
                                 nt_data,
-                                OpenPrep::NeedKey(Some(format!("读取密钥文件失败: {e}"))),
+                                OpenPrep::NeedKey {
+                                    error: Some(format!("读取密钥文件失败: {e}")),
+                                    saved_matches_path: false,
+                                },
                             ))
                         }
                     }
                 }
             }
-            if key_text.is_none() {
-                key_text = read_key_candidates(&req.path);
-            }
+            // 显式指定的密钥（启动参数 / 用户选择的密钥文件）保持原有优先级
             if let Some(mut text) = key_text {
                 let r = Passphrase::from_input(text.trim());
                 zeroize::Zeroize::zeroize(&mut text);
                 return Ok(match r {
-                    Ok(k) => (nt_data, OpenPrep::Open(Some(k))),
-                    Err(e) => (nt_data, OpenPrep::NeedKey(Some(e.to_string()))),
+                    Ok(k) => (
+                        nt_data,
+                        OpenPrep::Open {
+                            key: Some(k),
+                            notice: None,
+                        },
+                    ),
+                    Err(e) => (
+                        nt_data,
+                        OpenPrep::NeedKey {
+                            error: Some(e.to_string()),
+                            saved_matches_path: false,
+                        },
+                    ),
                 });
             }
-            Ok(match key_store::load_saved_key() {
-                Ok(Some(saved)) => (nt_data, OpenPrep::Open(Some(saved))),
-                Ok(None) => (nt_data, OpenPrep::NeedKey(None)),
-                Err(e) => (
-                    nt_data,
-                    OpenPrep::NeedKey(Some(format!("读取已保存密钥失败: {e}"))),
-                ),
-            })
+            // 自动密钥来源：只尝试绑定到当前库的已保存密钥，并逐个校验，
+            // 避免失效的 .ntqq_key 掩盖可用密钥。
+            let saved_result = key_store::load_saved_key_for(&req.path);
+            let saved_matches_path = matches!(&saved_result, Ok(lookup) if lookup.matches_path);
+            let saved_key_result = match saved_result {
+                Ok(lookup) => Ok(lookup.key),
+                Err(e) => Err(e),
+            };
+            let saved_for_compare = match &saved_key_result {
+                Ok(Some(k)) => Some(k.clone()),
+                _ => None,
+            };
+            let candidate_text = read_key_candidates(&req.path);
+            let (key, error) = choose_auto_key(saved_key_result, candidate_text, |k| {
+                validate_database_key(&req.path, k)
+            });
+            let mut notice = None;
+            if let (Some(chosen), Some(previous)) = (key.as_ref(), saved_for_compare.as_ref()) {
+                if saved_matches_path && previous.as_slice() != chosen.as_slice() {
+                    // 当前库的旧保存密钥已失效，且已由其他来源找到了可用密钥，更新为可用密钥
+                    if let Err(e) = key_store::save_key_for(&req.path, chosen) {
+                        notice = Some(format!("更新已保存密钥失败: {e}"));
+                    }
+                }
+            }
+            Ok((
+                nt_data,
+                match key {
+                    Some(k) => OpenPrep::Open {
+                        key: Some(k),
+                        notice,
+                    },
+                    None => OpenPrep::NeedKey {
+                        error,
+                        saved_matches_path,
+                    },
+                },
+            ))
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -2381,12 +2557,21 @@ impl ViewerApp {
                         view.state.error = Some(msg);
                         view.state.status = "打开失败".into();
                     }
-                    Ok((nt_data, OpenPrep::Open(key))) => view.start_open(path, key, nt_data, cx),
-                    Ok((nt_data, OpenPrep::NeedKey(err))) => {
-                        if let Some(e) = err.as_ref() {
+                    Ok((nt_data, OpenPrep::Open { key, notice })) => {
+                        view.pending_notice = notice;
+                        view.start_open(path, key, nt_data, cx);
+                    }
+                    Ok((
+                        nt_data,
+                        OpenPrep::NeedKey {
+                            error,
+                            saved_matches_path,
+                        },
+                    )) => {
+                        if let Some(e) = error.as_ref() {
                             view.state.error = Some(e.clone());
                         }
-                        view.open_key_dialog(path, nt_data, err, window, cx);
+                        view.open_key_dialog(path, nt_data, error, saved_matches_path, window, cx);
                     }
                 }
                 cx.notify();
@@ -2400,9 +2585,13 @@ impl ViewerApp {
         path: PathBuf,
         nt_data: Option<PathBuf>,
         error: Option<String>,
+        saved_matches_path: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 只有密钥确实是为当前数据库保存的才默认勾选；其他库密钥不默认覆盖
+        self.remember_key = saved_matches_path;
+        self.pending_key_saved_matches = saved_matches_path;
         self.pending_key_path = Some(path);
         self.pending_key_nt_data = nt_data;
         self.remember_key_touched = false;
@@ -2506,6 +2695,8 @@ impl ViewerApp {
                         // 密钥窗口对应的待定路径不再需要
                         view.pending_key_path = None;
                         view.pending_key_nt_data = None;
+                        view.pending_key_saved_matches = false;
+                        view.clear_pending_scroll_anchor();
                         view.session_stats = SessionStats::compute(&state);
                         view.state = state;
                         view.message_scroll.scroll_to_bottom();
@@ -2524,7 +2715,7 @@ impl ViewerApp {
                         if view.save_key_on_success {
                             view.save_key_on_success = false;
                             if let Some(key) = view.passphrase.as_ref() {
-                                if let Err(e) = key_store::save_key(key) {
+                                if let Err(e) = key_store::save_key_for(&path, key) {
                                     view.pending_notice = Some(format!("保存密钥失败: {e}"));
                                 }
                             }
@@ -2535,26 +2726,41 @@ impl ViewerApp {
                         }
                     }
                     Err(e) => {
-                        view.save_key_on_success = false;
-                        view.pending_notice = None;
+                        let pending_notice = view.pending_notice.take();
                         let is_key_error =
                             matches!(&e, CoreError::MissingKey { .. } | CoreError::WrongKey(_));
                         let is_hot_wal = matches!(&e, CoreError::HotWal { .. });
-                        view.state.error = Some(e.to_string());
-                        view.state.status = "打开失败".into();
+                        view.state.error = Some(match pending_notice.as_ref() {
+                            Some(notice) => format!("{e}；{notice}"),
+                            None => e.to_string(),
+                        });
+                        view.state.status = match pending_notice {
+                            Some(notice) => format!("打开失败 · {notice}"),
+                            None => "打开失败".into(),
+                        };
                         if is_hot_wal {
-                            // 记住本次待打开参数，供“忽略 WAL 继续打开”使用（不影响当前已打开的库）
+                            // 保留 save_key_on_success：用户忽略 WAL 继续打开成功后仍应保存密钥
                             view.pending_open = Some((path.clone(), key.clone(), nt_data.clone()));
                             view.show_hot_wal_dialog = true;
-                        } else if is_key_error {
-                            // 密钥错误总是针对“本次”打开的库，不复用之前的待定路径
-                            view.pending_key_path = Some(path.clone());
-                            view.pending_key_nt_data = nt_data.clone();
-                            view.remember_key_touched = false;
-                            view.extract_seq = view.extract_seq.wrapping_add(1);
-                            view.extracting_key = false;
-                            view.show_key_dialog = true;
-                            view.key_dialog_error = Some(e.to_string());
+                        } else {
+                            view.save_key_on_success = false;
+                            if is_key_error {
+                                // 密钥错误总是针对“本次”打开的库，不复用之前的待定路径
+                                let saved_matches = view
+                                    .pending_key_path
+                                    .as_deref()
+                                    .is_some_and(|p| p == path.as_path())
+                                    && view.pending_key_saved_matches;
+                                view.remember_key = saved_matches;
+                                view.pending_key_saved_matches = saved_matches;
+                                view.pending_key_path = Some(path.clone());
+                                view.pending_key_nt_data = nt_data.clone();
+                                view.remember_key_touched = false;
+                                view.extract_seq = view.extract_seq.wrapping_add(1);
+                                view.extracting_key = false;
+                                view.show_key_dialog = true;
+                                view.key_dialog_error = Some(e.to_string());
+                            }
                         }
                     }
                 }
@@ -2584,14 +2790,23 @@ impl ViewerApp {
         // 清空输入框中的明文（Passphrase 负责内存清零）
         self.key_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.save_key_on_success = self.remember_key && key_store::is_supported();
-        // 只有用户在本窗口主动取消勾选时才删除已保存密钥；
-        // 临时输入其他库的密钥不应清掉已存密钥。
-        if key_store::is_supported() && self.remember_key_touched && !self.remember_key {
-            let _ = key_store::clear_saved_key();
-        }
+        self.apply_remember_key_choice();
         let nt_data = self.pending_key_nt_data.clone();
         self.start_open(path, Some(key), nt_data, cx);
+    }
+
+    /// 应用当前密钥窗口中“记住密钥”的选择。
+    /// 只有用户在本窗口主动取消勾选时才删除已保存密钥；
+    /// 临时输入其他库的密钥不应清掉已存密钥。
+    fn apply_remember_key_choice(&mut self) {
+        self.save_key_on_success = self.remember_key && key_store::is_supported();
+        if key_store::is_supported() && self.remember_key_touched && !self.remember_key {
+            if let Err(e) = key_store::clear_saved_key() {
+                self.pending_notice = Some(format!("删除已保存密钥失败: {e}"));
+            } else {
+                self.pending_key_saved_matches = false;
+            }
+        }
     }
 
     fn start_media_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
@@ -2763,6 +2978,7 @@ impl ViewerApp {
     fn on_hot_wal_cancel(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
         self.show_hot_wal_dialog = false;
         self.pending_open = None;
+        self.save_key_on_success = false;
         self.state.error = None;
         self.state.status = "已取消打开".into();
         cx.notify();
@@ -2828,7 +3044,7 @@ impl ViewerApp {
                 match result {
                     Ok(key) => {
                         let nt_data = view.pending_key_nt_data.clone();
-                        view.save_key_on_success = view.remember_key && key_store::is_supported();
+                        view.apply_remember_key_choice();
                         view.start_open(path, Some(key), nt_data, cx);
                     }
                     Err(e) => {
@@ -3050,6 +3266,7 @@ impl ViewerApp {
                                 .iter()
                                 .rposition(|m| m.time <= ts)
                                 .unwrap_or_else(|| view.state.messages.len().saturating_sub(1));
+                            view.clear_pending_scroll_anchor();
                             view.highlight_msg_id = view.state.messages.get(ix).map(|m| m.msg_id);
                             view.message_scroll
                                 .scroll_to_item(ix, ScrollStrategy::Center);
@@ -3093,9 +3310,13 @@ impl ViewerApp {
                 match result {
                     Ok(page) => {
                         view.state.error = None;
+                        let anchor = view.capture_message_scroll_anchor();
                         let added = view.state.apply_older_page_for(&target_session, page);
                         if added.unwrap_or(0) > 0 {
-                            view.message_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            if let Some(anchor) = anchor {
+                                // 加载更早会从尾部截断，锚点若恰好被截掉则贴近底部
+                                view.set_pending_scroll_anchor(anchor, false);
+                            }
                         }
                     }
                     Err(e) => view.state.error = Some(e.to_string()),
@@ -3134,9 +3355,13 @@ impl ViewerApp {
                 match result {
                     Ok(page) => {
                         view.state.error = None;
+                        let anchor = view.capture_message_scroll_anchor();
                         let added = view.state.apply_newer_page_for(&target_session, page);
                         if added.unwrap_or(0) > 0 {
-                            view.message_scroll.scroll_to_bottom();
+                            if let Some(anchor) = anchor {
+                                // 加载更新会从头部丢弃最旧消息，锚点若被丢弃则落到新列表顶部
+                                view.set_pending_scroll_anchor(anchor, true);
+                            }
                         }
                     }
                     Err(e) => view.state.error = Some(e.to_string()),
@@ -3400,6 +3625,7 @@ impl ViewerApp {
                 match result {
                     Ok((session, page)) => {
                         view.state.error = None;
+                        view.clear_pending_scroll_anchor();
                         view.clear_card_view_state();
                         view.state.apply_selected_page(session, page);
                         view.message_scroll.scroll_to_bottom();
@@ -3445,6 +3671,7 @@ impl ViewerApp {
                         else {
                             return;
                         };
+                        view.clear_pending_scroll_anchor();
                         view.highlight_msg_id = view.state.messages.get(ix).map(|m| m.msg_id);
                         view.message_scroll
                             .scroll_to_item(ix, ScrollStrategy::Center);
@@ -3504,6 +3731,7 @@ impl ViewerApp {
                         let ix = view
                             .state
                             .apply_open_at_message(session, msg_id, timestamp, target);
+                        view.clear_pending_scroll_anchor();
                         view.highlight_msg_id = view.state.messages.get(ix).map(|m| m.msg_id);
                         view.message_scroll
                             .scroll_to_item(ix, ScrollStrategy::Center);
@@ -3530,6 +3758,71 @@ impl ViewerApp {
         self.cached_visible_counts.clear();
         self.card_view_rev = self.card_view_rev.wrapping_add(1);
         self.size_cache = None;
+    }
+
+    fn estimated_row_height(&self, ix: usize) -> f32 {
+        let Some(msg) = self.state.messages.get(ix) else {
+            return 0.0;
+        };
+        let day_change = ix == 0
+            || self
+                .state
+                .messages
+                .get(ix.saturating_sub(1))
+                .map(|prev| prev.date_bucket != msg.date_bucket)
+                .unwrap_or(true);
+        estimate_message_height(
+            msg,
+            self.state.show_media,
+            day_change,
+            &self.raw_card_views,
+            &self.expanded_forward_nodes,
+            &self.cached_visible_counts,
+        )
+        .as_f32()
+    }
+
+    fn capture_message_scroll_anchor(&self) -> Option<MessageScrollAnchor> {
+        if self.state.messages.is_empty() {
+            return None;
+        }
+        let offset_y = self.message_scroll.offset().y.as_f32();
+        let top = (-offset_y).max(0.0);
+        let mut acc = 0.0f32;
+        for ix in 0..self.state.messages.len() {
+            let h = self.estimated_row_height(ix).max(1.0);
+            let is_last = ix + 1 == self.state.messages.len();
+            if top < acc + h || is_last {
+                return Some(MessageScrollAnchor {
+                    msg_id: self.state.messages[ix].msg_id,
+                    intra: (top - acc).clamp(0.0, h),
+                });
+            }
+            acc += h;
+        }
+        None
+    }
+
+    fn apply_message_scroll_anchor(&mut self, anchor: MessageScrollAnchor, missing_to_top: bool) {
+        let msg_ids: Vec<i64> = self.state.messages.iter().map(|m| m.msg_id).collect();
+        let row_heights: Vec<f32> = (0..self.state.messages.len())
+            .map(|ix| self.estimated_row_height(ix).max(1.0))
+            .collect();
+        if let Some(y) =
+            message_scroll_anchor_offset(anchor, &msg_ids, &row_heights, missing_to_top)
+        {
+            self.message_scroll.set_offset(point(px(0.), px(-y)));
+        }
+    }
+
+    fn clear_pending_scroll_anchor(&mut self) {
+        self.scroll_anchor_seq = self.scroll_anchor_seq.wrapping_add(1);
+        self.pending_scroll_anchor = None;
+    }
+
+    fn set_pending_scroll_anchor(&mut self, anchor: MessageScrollAnchor, missing_to_top: bool) {
+        self.scroll_anchor_seq = self.scroll_anchor_seq.wrapping_add(1);
+        self.pending_scroll_anchor = Some((anchor, missing_to_top));
     }
 
     fn toggle_raw_card(&mut self, key: String, cx: &mut Context<Self>) {
@@ -4240,7 +4533,9 @@ impl ViewerApp {
             .w_full()
             .h(height)
             .overflow_hidden()
-            .px_4()
+            .pl(px(16.))
+            // 右侧为常显滚动条预留宽度，避免遮盖右对齐内容并拦截点击
+            .pr(px(16.) + Scrollbar::width())
             .pt(px(4.))
             .flex()
             .flex_col();
@@ -4574,17 +4869,7 @@ impl ViewerApp {
                     .text_xs()
                     .text_color(rgb(theme::MUTED))
                     .whitespace_normal()
-                    .child(format!(
-                        "[图片] {} · {}x{} · md5={}",
-                        if file_name.is_empty() {
-                            "(未命名)"
-                        } else {
-                            file_name.as_str()
-                        },
-                        width,
-                        height,
-                        md5
-                    ))
+                    .child(image_placeholder_label(file_name, *width, *height, md5))
                     .into_any_element()
             }
             Segment::Reply {
@@ -4679,6 +4964,7 @@ impl ViewerApp {
                 size,
                 local_path,
                 raw_local_path,
+                thumb_path,
             } => {
                 let title = format!(
                     "[文件] {}",
@@ -4688,7 +4974,7 @@ impl ViewerApp {
                         name.as_str()
                     }
                 );
-                let meta = format!("{} · md5={}", human_size(*size), md5);
+                let meta = file_meta(*size, md5);
                 let path_text = local_path.clone().or_else(|| raw_local_path.clone());
                 let mut card = div()
                     .flex()
@@ -4698,7 +4984,43 @@ impl ViewerApp {
                     .rounded_md()
                     .bg(rgb(theme::CARD))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
+                    .border_color(rgb(theme::BORDER));
+                if show_media {
+                    if let Some(thumb) = thumb_path.as_ref().map(PathBuf::from) {
+                        let preview = thumb.clone();
+                        card = card.child(
+                            img(thumb)
+                                .id(format!("file-thumb-{}-{}", msg_id, si))
+                                .w(px(180.))
+                                .h(px(120.))
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .object_fit(ObjectFit::Contain)
+                                .cursor_pointer()
+                                .with_fallback(|| {
+                                    div()
+                                        .w(px(180.))
+                                        .h(px(120.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_md()
+                                        .bg(rgb(theme::SURFACE))
+                                        .text_xs()
+                                        .text_color(rgb(theme::MUTED))
+                                        .child("[缩略图加载失败]")
+                                        .into_any_element()
+                                })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.preview_image = Some(preview.clone());
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+                card = card
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
@@ -4760,14 +5082,7 @@ impl ViewerApp {
                         .map(|d| format!("{:.1}s", d as f64 / 1000.0))
                         .unwrap_or_default()
                 );
-                let meta = format!(
-                    "md5={}{}",
-                    md5,
-                    local_path
-                        .as_ref()
-                        .map(|p| format!(" · {}", p))
-                        .unwrap_or_default()
-                );
+                let meta = md5_and_path(md5, local_path.as_deref());
                 let existing = local_path.as_ref().map(PathBuf::from);
                 let mut card = div()
                     .flex()
@@ -4885,14 +5200,7 @@ impl ViewerApp {
                 );
                 let path_text = local_path.clone().or_else(|| raw_local_path.clone());
                 let video_path = path_text.as_ref().map(PathBuf::from);
-                let meta = format!(
-                    "md5={}{}",
-                    md5,
-                    path_text
-                        .as_ref()
-                        .map(|p| format!(" · {}", p))
-                        .unwrap_or_default()
-                );
+                let meta = md5_and_path(md5, path_text.as_deref());
                 let mut card = div()
                     .flex()
                     .flex_col()
@@ -5662,7 +5970,7 @@ impl ViewerApp {
         )
     }
 
-    fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.state.db.is_none() && self.loading_text.is_none() {
             return self.render_welcome(cx);
         }
@@ -5928,6 +6236,19 @@ impl ViewerApp {
                 sizes
             }
         };
+        if let Some((anchor, missing_to_top)) = self.pending_scroll_anchor.take() {
+            let anchor_seq = self.scroll_anchor_seq;
+            // 先立即定位；gpui 会在下一帧渲染前执行 next_frame 回调，再应用一次以覆盖
+            // 可能仍挂起的 deferred_scroll_to_bottom/item。
+            self.apply_message_scroll_anchor(anchor, missing_to_top);
+            cx.on_next_frame(window, move |view, _window, cx| {
+                if view.scroll_anchor_seq != anchor_seq {
+                    return;
+                }
+                view.apply_message_scroll_anchor(anchor, missing_to_top);
+                cx.notify();
+            });
+        }
         let view = cx.entity();
         let scroll = self.message_scroll.clone();
         let list = v_virtual_list(view, "message-list", sizes, |this, range, _window, cx| {
@@ -5939,7 +6260,21 @@ impl ViewerApp {
         })
         .track_scroll(&scroll)
         .size_full();
-        main = main.child(div().flex_1().min_h(px(0.)).child(list));
+        let scrollbar = Scrollbar::vertical(&scroll)
+            .viewport_from_layout()
+            .mode(ScrollbarMode::Always)
+            .max_fps(60);
+        main = main.child(
+            div().relative().flex_1().min_h(px(0.)).child(list).child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(Scrollbar::width())
+                    .child(scrollbar),
+            ),
+        );
         main.into_any_element()
     }
 
@@ -6300,7 +6635,7 @@ impl Drop for ViewerApp {
 }
 
 impl Render for ViewerApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div()
             .relative()
             .size_full()
@@ -6311,7 +6646,7 @@ impl Render for ViewerApp {
             .font_family(ui_font());
 
         root = root.on_drop::<ExternalPaths>(cx.listener(Self::on_dropped_paths));
-        root = root.child(self.render_top_bar(_window, cx));
+        root = root.child(self.render_top_bar(window, cx));
         root = root.child(
             div()
                 .flex_1()
@@ -6320,7 +6655,7 @@ impl Render for ViewerApp {
                 .flex_row()
                 .overflow_hidden()
                 .child(self.render_sidebar(cx))
-                .child(self.render_main(cx)),
+                .child(self.render_main(window, cx)),
         );
 
         if let Some(path) = self.preview_image.clone() {
@@ -6421,6 +6756,90 @@ mod tests {
         let msg = message_with_segments(vec![reply]);
         let total = estimate_message_height(&msg, false, false, &raw, &expanded, &limits);
         assert!(total > px(300.0));
+    }
+
+    #[test]
+    fn scroll_anchor_tracks_message_and_falls_back_to_requested_edge() {
+        let anchor = MessageScrollAnchor {
+            msg_id: 20,
+            intra: 5.0,
+        };
+        let ids = [10, 20, 30];
+        let heights = [10.0, 20.0, 30.0];
+        assert_eq!(
+            message_scroll_anchor_offset(anchor, &ids, &heights, true),
+            Some(15.0)
+        );
+        let missing = MessageScrollAnchor {
+            msg_id: 99,
+            intra: 5.0,
+        };
+        assert_eq!(
+            message_scroll_anchor_offset(missing, &ids, &heights, true),
+            Some(0.0)
+        );
+        assert_eq!(
+            message_scroll_anchor_offset(missing, &ids, &heights, false),
+            Some(30.0)
+        );
+        assert_eq!(message_scroll_anchor_offset(missing, &[], &[], true), None);
+    }
+
+    #[test]
+    fn auto_key_passes_non_key_errors_to_real_open_flow() {
+        let saved = Passphrase::from_input("00112233445566778899aabbccddeeff").unwrap();
+        let (key, err) = choose_auto_key(Ok(Some(saved.clone())), None, |_| {
+            Err(CoreError::DatabaseCorrupt("damaged page".into()))
+        });
+        assert!(err.is_none());
+        assert_eq!(key.unwrap().as_slice(), saved.as_slice());
+    }
+
+    #[test]
+    fn auto_key_skips_stale_candidate_and_uses_saved_key() {
+        let saved = Passphrase::from_input("00112233445566778899aabbccddeeff").unwrap();
+        let (key, err) = choose_auto_key(
+            Ok(Some(saved.clone())),
+            Some("ffffffffffffffffffffffffffffffff".into()),
+            |candidate| {
+                if candidate.as_slice() == saved.as_slice() {
+                    Ok(())
+                } else {
+                    Err(CoreError::WrongKey("bad key".into()))
+                }
+            },
+        );
+        assert!(err.is_none());
+        assert_eq!(key.unwrap().as_slice(), saved.as_slice());
+    }
+
+    #[test]
+    fn auto_key_falls_back_to_ntqq_key_when_saved_key_is_stale() {
+        let stale = Passphrase::from_input("00112233445566778899aabbccddeeff").unwrap();
+        let good_text = "ffffffffffffffffffffffffffffffff";
+        let good = Passphrase::from_input(good_text).unwrap();
+        let (key, err) = choose_auto_key(Ok(Some(stale)), Some(good_text.into()), |candidate| {
+            if candidate.as_slice() == good.as_slice() {
+                Ok(())
+            } else {
+                Err(CoreError::WrongKey("bad key".into()))
+            }
+        });
+        assert!(err.is_none());
+        assert_eq!(key.unwrap().as_slice(), good.as_slice());
+    }
+
+    #[test]
+    fn auto_key_reports_error_when_no_candidate_works() {
+        let (key, err) = choose_auto_key(
+            Ok(Some(
+                Passphrase::from_input("00112233445566778899aabbccddeeff").unwrap(),
+            )),
+            None,
+            |_| Err(CoreError::WrongKey("bad key".into())),
+        );
+        assert!(key.is_none());
+        assert!(err.unwrap().contains("bad key"));
     }
 
     #[test]

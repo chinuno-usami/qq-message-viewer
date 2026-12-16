@@ -627,7 +627,10 @@ fn format_segment(seg: &Segment) -> String {
             local_path,
             ..
         } => {
-            let mut s = format!("[文件 {} {} bytes md5={}", name, size, md5);
+            let mut s = format!("[文件 {} {} bytes", name, size);
+            if !md5.trim().is_empty() {
+                s.push_str(&format!(" md5={}", md5.trim()));
+            }
             if let Some(p) = local_path {
                 s.push_str(&format!(" -> {}", p));
             }
@@ -640,12 +643,15 @@ fn format_segment(seg: &Segment) -> String {
             local_path,
             duration_ms,
         } => {
-            let mut s = format!(
-                "[语音 {} {} md5={}",
-                file_name,
-                duration_ms.map(|d| format!("{}ms", d)).unwrap_or_default(),
-                md5
-            );
+            let mut s = format!("[语音 {}", file_name);
+            let duration = duration_ms.map(|d| format!("{}ms", d)).unwrap_or_default();
+            if !duration.is_empty() {
+                s.push(' ');
+                s.push_str(&duration);
+            }
+            if !md5.trim().is_empty() {
+                s.push_str(&format!(" md5={}", md5.trim()));
+            }
             if let Some(p) = local_path {
                 s.push_str(&format!(" -> {}", p));
             }
@@ -662,13 +668,15 @@ fn format_segment(seg: &Segment) -> String {
             ..
         } => {
             let mut s = format!(
-                "[视频 {} {}x{} {}s md5={}",
+                "[视频 {} {}x{} {}s",
                 file_name,
                 width,
                 height,
-                duration.unwrap_or(0),
-                md5
+                duration.unwrap_or(0)
             );
+            if !md5.trim().is_empty() {
+                s.push_str(&format!(" md5={}", md5.trim()));
+            }
             if let Some(p) = local_path {
                 s.push_str(&format!(" -> {}", p));
             }

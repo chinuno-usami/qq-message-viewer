@@ -30,7 +30,8 @@ Windows CI 编译验证（`.github/workflows/ci.yml`）。
 密钥保存与提取（仅 Windows）：
 
 - 勾选“记住密钥”后使用 `CryptProtectData`（DPAPI，当前用户）加密保存到
-  `%LOCALAPPDATA%\qq-message-viewer\ntqq_key.dpapi`；取消勾选即删除。
+  `%LOCALAPPDATA%\qq-message-viewer\ntqq_key.dpapi`；保存记录与数据库路径绑定，
+  移动/重命名数据库后需重新输入；取消勾选并确认即删除。
 - 登录 QQ 后可在密钥窗口显式点击“从 QQ 进程提取”：只读扫描 `QQ.exe` / `QQNT.exe`
   内存，以 `\x09HMAC_SHA1` 锚点定位其附近的 16 字节 raw key 候选，并用当前库第 1 页
   SQLCipher HMAC 校验；不注入、不 hook，失败会留在窗口供手动输入。

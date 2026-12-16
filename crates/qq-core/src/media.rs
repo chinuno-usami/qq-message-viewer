@@ -1,7 +1,8 @@
 //! `nt_data` 媒体索引与附件定位（只读，不联网）。
-//! 匹配优先级：本地缓存路径 → MD5 → 文件名（统一小写归一）。
+//! 文件附件匹配优先级：精确原始路径 → 唯一文件名 → MD5；
+//! 媒体资源按缓存目录优先级（Ori/普通 > Pic 等缓存 > Thumb/Temp），名称统一小写归一。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::model::{Message, Segment};
@@ -74,6 +75,64 @@ pub struct MediaIndex {
     by_name: HashMap<String, (Priority, PathBuf)>,
     /// (媒体类别, 小写 stem (去扩展名，及 '_' 前缀 md5)) → 最佳路径
     by_stem: HashMap<(MediaKind, String), (Priority, PathBuf)>,
+    /// 文件消息可用的附件路径（优先原目录，Pic/Ori 等仅作兜底）
+    file_by_name: HashMap<String, (Priority, PathBuf)>,
+    file_by_stem: HashMap<(MediaKind, String), (Priority, PathBuf)>,
+    /// 文件索引中出现多个不同路径的同名文件，按文件名匹配时必须放弃
+    file_name_conflicts: HashSet<String>,
+}
+
+/// 去掉 QQ 路径里的 `::NTOSFull::` 前缀（用于真实文件系统路径）。
+///
+/// 不 trim 首尾空白：真实文件名可能合法地包含空格。
+pub fn clean_qq_path(raw: &str) -> String {
+    raw.strip_prefix("::NTOSFull::").unwrap_or(raw).to_string()
+}
+
+/// 清理消息内容里携带的不可信路径：去 `::NTOSFull::` 前缀并去掉首尾空白。
+///
+/// 与真实路径清理分开，避免对真实文件名错误 trim。
+pub fn clean_message_path(raw: &str) -> String {
+    let trimmed_start = raw.trim_start();
+    clean_qq_path(trimmed_start).trim().to_string()
+}
+
+/// 返回去掉 root 前缀（以及 root 位于 nt_data 父目录时多出的 `nt_data` 顶层）后的相对路径。
+fn relative_under_nt_data(root: Option<&Path>, path: &Path) -> String {
+    let rel = root
+        .and_then(|r| path.strip_prefix(r).ok())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    let start = parts
+        .iter()
+        .rposition(|p| *p == "nt_data")
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    parts[start..].join("/")
+}
+
+/// 文件消息附件索引优先级：Thumb/Temp 不收录；普通目录（如 FileRecv）优先于
+/// Pic/Video 等媒体缓存目录，避免只下载了缩略图时抢走原文件的位置。
+fn file_attachment_priority(root: Option<&Path>, path: &Path) -> Option<Priority> {
+    match path_priority(root, path) {
+        Priority::Thumb | Priority::Temp => return None,
+        Priority::Ori | Priority::Other => {}
+    }
+    let rel = relative_under_nt_data(root, path);
+    let first = rel.split('/').next().unwrap_or("");
+    if matches!(first, "thumb" | "temp") {
+        return None;
+    }
+    // 复用 Priority 的数值排序：数值越小越优先，因此缓存目录映射为 Other，普通目录映射为 Ori。
+    let cache_dir = matches!(first, "pic" | "video" | "ptt" | "emoji" | "offpic");
+    Some(if cache_dir {
+        Priority::Other
+    } else {
+        Priority::Ori
+    })
 }
 
 impl MediaIndex {
@@ -118,12 +177,39 @@ impl MediaIndex {
         let lower_name = name.to_lowercase();
         let kind = media_kind(&lower_name);
         insert_best(&mut self.by_name, lower_name.clone(), prio, &path);
+        let file_prio = file_attachment_priority(self.root.as_deref(), &path);
+        if let Some(file_prio) = file_prio {
+            if self
+                .file_by_name
+                .get(&lower_name)
+                .is_some_and(|(_, existing)| existing != &path)
+            {
+                self.file_name_conflicts.insert(lower_name.clone());
+            }
+            insert_best(&mut self.file_by_name, lower_name.clone(), file_prio, &path);
+        }
         if let Some(stem) = Path::new(&lower_name).file_stem().and_then(|s| s.to_str()) {
             insert_best(&mut self.by_stem, (kind, stem.to_string()), prio, &path);
+            if let Some(file_prio) = file_prio {
+                insert_best(
+                    &mut self.file_by_stem,
+                    (kind, stem.to_string()),
+                    file_prio,
+                    &path,
+                );
+            }
             // 商城表情 md5_thu.png → 也登记 md5
             if let Some((head, _)) = stem.split_once('_') {
                 if head.len() == 32 && head.chars().all(|c| c.is_ascii_hexdigit()) {
                     insert_best(&mut self.by_stem, (kind, head.to_string()), prio, &path);
+                    if let Some(file_prio) = file_prio {
+                        insert_best(
+                            &mut self.file_by_stem,
+                            (kind, head.to_string()),
+                            file_prio,
+                            &path,
+                        );
+                    }
                 }
             }
         }
@@ -141,13 +227,20 @@ impl MediaIndex {
     /// 安全：`raw` 来自消息内容（不可信）。只返回规范化后位于 nt_data 根目录内的文件；
     /// 未配置根目录时不解析任何原始路径，避免导出时嵌入任意本地文件。
     pub fn resolve_raw_path(&self, raw: &str) -> Option<PathBuf> {
-        let raw = raw.trim();
-        if raw.is_empty() {
+        self.resolve_raw_path_with_name_fallback(raw, true)
+    }
+
+    fn resolve_raw_path_with_name_fallback(
+        &self,
+        raw: &str,
+        allow_name_fallback: bool,
+    ) -> Option<PathBuf> {
+        let cleaned = clean_message_path(raw);
+        if cleaned.is_empty() {
             return None;
         }
         let root = self.root.as_ref()?;
-        // 去掉 QQ 的 NTOSFull 前缀
-        let cleaned = raw.strip_prefix("::NTOSFull::").unwrap_or(raw);
+        let cleaned = cleaned.as_str();
         // 本机直接可用的绝对路径（同机查看）：必须落在 nt_data 根目录内
         if let Some(p) = self.contained_file(Path::new(cleaned)) {
             return Some(p);
@@ -165,10 +258,12 @@ impl MediaIndex {
                 }
             }
         }
-        if let Some(p) = self.by_name.get(&filename.to_lowercase()) {
-            let candidate = p.1.clone();
-            if candidate.starts_with(root) {
-                return Some(candidate);
+        if allow_name_fallback {
+            if let Some(p) = self.by_name.get(&filename.to_lowercase()) {
+                let candidate = p.1.clone();
+                if candidate.starts_with(root) {
+                    return Some(candidate);
+                }
             }
         }
         None
@@ -245,9 +340,68 @@ impl MediaIndex {
     }
 
     pub fn resolve_file(&self, raw: Option<&str>, md5: &str, name: &str) -> Option<PathBuf> {
-        raw.and_then(|r| self.resolve_raw_path(r))
-            .or_else(|| self.find_by_md5(md5))
-            .or_else(|| self.find_by_name(name))
+        // 原始路径只接受真实存在的精确路径，不走全局同名兜底（否则可能落到缩略图）
+        raw.and_then(|r| self.resolve_raw_path_with_name_fallback(r, false))
+            .or_else(|| self.find_file_by_name(name))
+            .or_else(|| self.find_file_by_md5(md5, name))
+    }
+
+    /// 文件消息缩略图：QQ 通常以原文件 MD5 命名图片预览缓存（如 Pic/.../Ori/<md5>.jpg）。
+    pub fn resolve_file_thumbnail(&self, md5: &str) -> Option<PathBuf> {
+        self.find_by_md5_in(md5, &[MediaKind::Image])
+    }
+
+    fn find_file_by_name(&self, name: &str) -> Option<PathBuf> {
+        let k = name.trim().to_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        if !self.file_name_conflicts.contains(&k) {
+            if let Some((_, p)) = self.file_by_name.get(&k) {
+                return Some(p.clone());
+            }
+        }
+        let base = k.rsplit('/').next().unwrap_or(&k);
+        if base.is_empty() || self.file_name_conflicts.contains(base) {
+            return None;
+        }
+        self.file_by_name.get(base).map(|(_, p)| p.clone())
+    }
+
+    fn find_file_by_md5(&self, md5: &str, name: &str) -> Option<PathBuf> {
+        let k = md5.trim().to_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        let lower_name = name.trim().to_lowercase();
+        let expected = if lower_name.is_empty() {
+            MediaKind::Other
+        } else {
+            media_kind(&lower_name)
+        };
+        if lower_name.is_empty() {
+            let best = ALL_KINDS
+                .iter()
+                .filter_map(|kind| self.file_by_stem.get(&(*kind, k.clone())))
+                .min_by_key(|(prio, _)| *prio as u8);
+            if let Some((_, p)) = best {
+                return Some(p.clone());
+            }
+        } else {
+            // 文件内容 MD5 相同但缓存里可能同时存在同 MD5 的缩略图（图片类别）。
+            // 只有类别与消息文件名扩展名一致时才接受，避免 report.pdf 命中 md5.jpg。
+            if let Some((_, p)) = self.file_by_stem.get(&(expected, k.clone())) {
+                return Some(p.clone());
+            }
+        }
+        // 无扩展名且以 MD5 命名的文件：by_name 键即 md5。
+        // 仅在没有明确媒体扩展名（Other）时兜底，避免 photo.jpg 命中无扩展名文件表。
+        if expected == MediaKind::Other && !self.file_name_conflicts.contains(&k) {
+            if let Some((_, p)) = self.file_by_name.get(&k) {
+                return Some(p.clone());
+            }
+        }
+        None
     }
 }
 
@@ -308,10 +462,14 @@ fn apply_segment(seg: &mut Segment, idx: &MediaIndex) {
             md5,
             local_path,
             raw_local_path,
+            thumb_path,
             ..
         } => {
             if let Some(p) = idx.resolve_file(raw_local_path.as_deref(), md5, name) {
                 *local_path = Some(p.to_string_lossy().to_string());
+            }
+            if let Some(p) = idx.resolve_file_thumbnail(md5) {
+                *thumb_path = Some(p.to_string_lossy().to_string());
             }
         }
         Segment::Voice {
@@ -371,6 +529,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clean_qq_path_preserves_real_path_whitespace() {
+        assert_eq!(
+            clean_qq_path("::NTOSFull::C:\\a b\\file "),
+            "C:\\a b\\file "
+        );
+        assert_eq!(clean_qq_path(" /tmp/a "), " /tmp/a ");
+    }
+
+    #[test]
+    fn clean_message_path_trims_untrusted_whitespace() {
+        assert_eq!(
+            clean_message_path("::NTOSFull:: C:\\a b\\file "),
+            "C:\\a b\\file"
+        );
+        assert_eq!(clean_message_path(" /tmp/a "), "/tmp/a");
+        assert_eq!(clean_message_path("  ::NTOSFull::C:\\x  "), "C:\\x");
+    }
+
+    #[test]
     fn resolves_case_insensitive_md5_and_name() {
         let dir = std::env::temp_dir().join(format!("qq-media-test-{}", std::process::id()));
         let sub = dir.join("Pic/2026-12/Ori");
@@ -383,6 +560,12 @@ mod tests {
         let raw = r"::NTOSFull::C:\Users\x\nt_qq\nt_data\Pic\2026-12\Ori\abcdef.jpg";
         let resolved = idx.resolve_raw_path(raw).expect("raw path should resolve");
         // Windows 大小写不敏感且允许混合分隔符，直接比较规范化后的路径。
+        assert_eq!(resolved.canonicalize().ok(), file.canonicalize().ok());
+        let raw_with_space =
+            "  ::NTOSFull:: C:\\Users\\x\\nt_qq\\nt_data\\Pic\\2026-12\\Ori\\abcdef.jpg  ";
+        let resolved = idx
+            .resolve_raw_path(raw_with_space)
+            .expect("message path whitespace should be trimmed");
         assert_eq!(resolved.canonicalize().ok(), file.canonicalize().ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -516,6 +699,114 @@ mod tests {
         };
         assert_eq!(thumb_path.as_deref(), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_message_prefers_original_attachment_over_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("qq-media-file-{}", std::process::id()));
+        let md5 = "abcdef0123456789abcdef0123456789";
+        let pic = dir.join("Pic").join("2026-01").join("Ori");
+        let recv = dir.join("FileRecv");
+        let _ = std::fs::create_dir_all(&pic);
+        let _ = std::fs::create_dir_all(&recv);
+        let thumb = pic.join(format!("{md5}.jpg"));
+        let original = recv.join("report.pdf");
+        let _ = std::fs::write(&thumb, b"thumb");
+        let _ = std::fs::write(&original, b"pdf");
+        let idx = MediaIndex::build(&dir);
+
+        let resolved = idx.resolve_file(None, md5, "report.pdf");
+        assert_eq!(resolved.as_ref(), Some(&original));
+
+        // 原文件未下载时也不能把预览缩略图当成原文件
+        let _ = std::fs::remove_file(&original);
+        let idx = MediaIndex::build(&dir);
+        assert_eq!(idx.resolve_file(None, md5, "report.pdf"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_file_names_fall_back_to_md5_instead_of_picking_randomly() {
+        let dir = std::env::temp_dir().join(format!("qq-media-conflict-{}", std::process::id()));
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let a = dir.join("FileRecv").join("A").join("Report.pdf");
+        let b = dir.join("FileRecv").join("B").join("Report.pdf");
+        let _ = std::fs::create_dir_all(a.parent().unwrap());
+        let _ = std::fs::create_dir_all(b.parent().unwrap());
+        let _ = std::fs::write(&a, b"pdf-a");
+        let _ = std::fs::write(&b, b"pdf-b");
+        let idx = MediaIndex::build(&dir);
+
+        // 同名不同路径时不能随机命中，应按 md5 回退；没有 md5 文件则返回 None
+        assert_eq!(idx.resolve_file(None, md5, "Report.pdf"), None);
+
+        let by_md5 = dir.join("FileRecv").join(md5);
+        let _ = std::fs::write(&by_md5, b"pdf-md5");
+        let idx = MediaIndex::build(&dir);
+        assert_eq!(
+            idx.resolve_file(None, md5, "Report.pdf"),
+            Some(by_md5.clone())
+        );
+        // 有明确图片扩展名时不回退到无扩展名 MD5 文件；空文件名才允许该兜底
+        assert_eq!(idx.resolve_file(None, md5, "photo.jpg"), None);
+        assert_eq!(idx.resolve_file(None, md5, ""), Some(by_md5));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_resolution_handles_nt_data_parent_and_pic_originals() {
+        let base = std::env::temp_dir().join(format!("qq-media-parent-{}", std::process::id()));
+        let root = base.join("nt_data");
+        let recv = root.join("FileRecv");
+        let pic = root
+            .join("Pic")
+            .join("2026-01")
+            .join("Ori")
+            .join("0123456789abcdef0123456789abcdef.jpg");
+        let _ = std::fs::create_dir_all(&recv);
+        let _ = std::fs::create_dir_all(pic.parent().unwrap());
+        let original = recv.join("report.pdf");
+        let _ = std::fs::write(&original, b"pdf");
+        let _ = std::fs::write(&pic, b"thumb");
+        let md5 = "0123456789abcdef0123456789abcdef";
+
+        // root 选到 nt_data 的父目录时，目录过滤仍需正确识别 nt_data 下的真实顶层目录
+        let idx = MediaIndex::build(&base);
+        assert_eq!(
+            idx.resolve_file(None, md5, "report.pdf"),
+            Some(original.clone())
+        );
+        assert_eq!(idx.resolve_file_thumbnail(md5), Some(pic.clone()));
+
+        let mut file = Segment::File {
+            name: "report.pdf".into(),
+            md5: md5.into(),
+            size: 0,
+            local_path: None,
+            raw_local_path: None,
+            thumb_path: None,
+        };
+        apply_segment(&mut file, &idx);
+        let Segment::File {
+            local_path,
+            thumb_path,
+            ..
+        } = &file
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            local_path.as_deref(),
+            Some(original.to_string_lossy().as_ref())
+        );
+        assert_eq!(thumb_path.as_deref(), Some(pic.to_string_lossy().as_ref()));
+
+        // 原文件缺失时，report.pdf 不能错用同 MD5 的图片缩略图；图片文件则可回退到 Pic/Ori
+        let _ = std::fs::remove_file(&original);
+        let idx = MediaIndex::build(&base);
+        assert_eq!(idx.resolve_file(None, md5, "report.pdf"), None);
+        assert_eq!(idx.resolve_file(None, md5, "photo.jpg"), Some(pic.clone()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

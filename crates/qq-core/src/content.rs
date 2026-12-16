@@ -544,13 +544,14 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
         }
         2 => {
             let raw_path = extract_string(fields, 45812);
+            let raw_path = crate::media::clean_message_path(&raw_path);
             let raw_local_path = if raw_path.is_empty() {
                 None
             } else {
                 Some(raw_path)
             };
             Segment::Image {
-                md5: extract_md5_any(fields, &[45406, 45862, 45503]),
+                md5: extract_md5_any(fields, &[45406, 45862]),
                 file_name: extract_string_any(fields, &[45402, 45403, 45815]),
                 local_path: None,
                 raw_local_path,
@@ -562,6 +563,7 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
         3 => {
             let p = extract_string(fields, 45403);
             let name = extract_string(fields, 45402);
+            let p = crate::media::clean_message_path(&p);
             let raw_local_path = if p.contains('/') || p.contains('\\') {
                 Some(p.clone())
             } else {
@@ -575,10 +577,12 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
                 } else {
                     String::new()
                 },
-                md5: extract_md5_any(fields, &[45406, 45503]),
+                // 45503 是 fileToken（下载凭据），不是文件 MD5；只使用 45406 md5Bytes
+                md5: extract_md5(fields, 45406),
                 size: flex_i64(fields, 45405).unwrap_or(0),
                 local_path: None,
                 raw_local_path,
+                thumb_path: None,
             }
         }
         4 => {
@@ -588,7 +592,7 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
                 .filter(|v| *v > 0)
                 .and_then(|s| s.checked_mul(1000));
             Segment::Voice {
-                md5: extract_md5_any(fields, &[45406, 45503]),
+                md5: extract_md5(fields, 45406),
                 file_name: extract_string_any(fields, &[45402, 45403]),
                 local_path: None,
                 duration_ms,
@@ -596,13 +600,15 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
         }
         5 => {
             let raw_path = extract_string_any(fields, &[45812, 45403]);
+            let raw_path = crate::media::clean_message_path(&raw_path);
             let raw_local_path = if raw_path.contains('/') || raw_path.contains('\\') {
                 Some(raw_path)
             } else {
                 None
             };
+            // 45503 是资源 ID/fileToken，不是内容 MD5；MD5 只取 45406，封面 MD5 取 45862
             Segment::Video {
-                md5: extract_md5_any(fields, &[45406, 45503, 45862]),
+                md5: extract_md5_any(fields, &[45406, 45862]),
                 thumb_md5: extract_md5_any(fields, &[45862]),
                 file_name: extract_string_any(fields, &[45402, 45403]),
                 local_path: None,
@@ -836,6 +842,69 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn file_path_strips_ntosfull_prefix_and_ignores_file_token() {
+        let file = content(
+            3,
+            &[
+                field_bytes(45402, b"report.pdf"),
+                field_bytes(
+                    45403,
+                    b"::NTOSFull::C:\\Users\\x\\nt_qq\\nt_data\\FileRecv\\report.pdf",
+                ),
+                field_varint(45405, 2048),
+                field_bytes(45406, &[0xab; 16]),
+                field_bytes(45503, b"not-an-md5-token"),
+            ],
+        );
+        let segs = parse_msg_body(&body(&[file])).unwrap();
+        match &segs[0] {
+            Segment::File {
+                name,
+                md5,
+                raw_local_path,
+                ..
+            } => {
+                assert_eq!(name, "report.pdf");
+                assert_eq!(md5, &"ab".repeat(16));
+                assert_eq!(
+                    raw_local_path.as_deref(),
+                    Some(r"C:\Users\x\nt_qq\nt_data\FileRecv\report.pdf")
+                );
+            }
+            _ => panic!("expected file"),
+        }
+    }
+
+    #[test]
+    fn resource_id_45503_is_not_treated_as_md5() {
+        let image = content(
+            2,
+            &[
+                field_bytes(45402, b"a.jpg"),
+                field_bytes(45503, b"resid-not-an-md5"),
+            ],
+        );
+        let voice = content(
+            4,
+            &[
+                field_bytes(45402, b"a.amr"),
+                field_bytes(45503, b"not-an-md5-token"),
+            ],
+        );
+        let video = content(
+            5,
+            &[
+                field_bytes(45402, b"a.mp4"),
+                field_bytes(45503, b"not-an-md5-token"),
+            ],
+        );
+        let segs = parse_msg_body(&body(&[image, voice, video])).unwrap();
+        assert!(matches!(&segs[0], Segment::Image { md5, .. } if md5.is_empty()));
+        assert!(matches!(&segs[1], Segment::Voice { md5, .. } if md5.is_empty()));
+        assert!(matches!(&segs[2], Segment::Video { md5, .. } if md5.is_empty()));
     }
 
     #[test]
