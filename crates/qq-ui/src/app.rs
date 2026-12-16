@@ -687,12 +687,12 @@ fn prepare_clipboard_image(bytes: &[u8], format: ImageFormat) -> Option<(Vec<u8>
 
 #[cfg(target_os = "windows")]
 fn copy_image_win32(png: &[u8], dib: &[u8]) -> bool {
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
     };
     use windows_sys::Win32::System::Ole::CF_DIB;
 
