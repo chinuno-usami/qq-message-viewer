@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config clang lld \
+            build-essential pkg-config clang lld libclang-dev \
             libsqlite3-dev \
             libxkbcommon-dev libxkbcommon-x11-dev \
             libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev \
@@ -62,6 +62,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: false
+
+      - name: Ensure libclang for bindgen
+        shell: pwsh
+        run: |
+          if (-not $env:LIBCLANG_PATH -and (Test-Path 'C:\Program Files\LLVM\bin\libclang.dll')) {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
 
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked -p qq-cli

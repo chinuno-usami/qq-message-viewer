@@ -6,7 +6,10 @@
 2. 安装 Visual Studio Build Tools（MSVC + Windows 10/11 SDK）
 3. 本仓库 `qq-core` 在 `cfg(windows)` 下对 `rusqlite` 启用了 `bundled` 特性，
    由 `cc` 编译内置 SQLite，**不依赖系统 sqlite3 / pkg-config**。
-4. GPUI 视图接入后，release 构建需要 Windows SDK 中的 `fxc.exe` 编译 D3D11 shader；
+4. 安装 LLVM（提供 `libclang.dll`）：桌面查看器的 SILK 语音解码依赖 `silk-codec`，
+   其 `bindgen` 构建脚本需要 `libclang`。若不在默认 PATH，请设置 `LIBCLANG_PATH`
+   指向 LLVM 的 `bin` 目录（例如 `C:\Program Files\LLVM\bin`）。
+5. GPUI 视图接入后，release 构建需要 Windows SDK 中的 `fxc.exe` 编译 D3D11 shader；
    请使用带 Windows SDK 的 Developer Command Prompt 构建：
 
 ```powershell

@@ -50,6 +50,10 @@ Linux/Windows GitHub Actions CI 见 `.github/workflows/ci.yml`；发版打包见
 平台构建与打包细节见 [docs/linux-build.md](docs/linux-build.md)、
 [docs/windows-build.md](docs/windows-build.md)、[docs/packaging.md](docs/packaging.md)。
 
+> 构建桌面查看器（`--features gpui`）时，语音解码依赖 `silk-codec`，其构建脚本通过
+> `bindgen` 调用 `libclang`。Linux 需要安装 `clang` 与 `libclang-dev`；Windows 需要安装
+> LLVM（确保 `libclang.dll` 可被找到，必要时设置 `LIBCLANG_PATH` 指向其 `bin` 目录）。
+
 ## 安全与限制
 
 - 不会联网、不会写回原数据库；搜索缓存写入数据库同目录 `viewer-cache.sqlite`

@@ -10,7 +10,7 @@ Debian / Ubuntu：
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-  build-essential pkg-config clang lld \
+  build-essential pkg-config clang lld libclang-dev \
   libsqlite3-dev \
   libxkbcommon-dev libxkbcommon-x11-dev \
   libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shm0-dev \
@@ -19,6 +19,10 @@ sudo apt-get install -y \
 
 其中 `libxkbcommon-x11-dev` 是链接 GPUI 二进制时必需的系统库（仅安装运行时
 `libxkbcommon-x11.so.0` 不够，链接器需要 `.so` 开发符号链接）。
+
+桌面查看器启用 `gpui` 特性时会编译 `silk-codec` 以解码 QQ SILK 语音；其 `bindgen`
+构建依赖 `libclang`，因此需要上面的 `clang` + `libclang-dev`（以及 C 编译器）。
+如果 `libclang` 安装在非默认位置，可设置 `LIBCLANG_PATH=/path/to/libclang`。
 
 ## 构建与运行
 

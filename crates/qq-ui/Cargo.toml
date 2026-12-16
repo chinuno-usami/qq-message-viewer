@@ -18,6 +18,9 @@ gpui = [
     "dep:serde_json",
     "dep:sha2",
     "dep:zeroize",
+    "dep:image",
+    "dep:silk-codec",
+    "dep:windows-sys",
 ]
 
 [dependencies]
@@ -32,6 +35,11 @@ rfd = { version = "0.15", optional = true }
 serde_json = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 zeroize = { version = "=1.9.2", optional = true }
+image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"], optional = true }
+silk-codec = { version = "0.4.1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", optional = true, features = ["Win32_Foundation", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_Media_Audio"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }

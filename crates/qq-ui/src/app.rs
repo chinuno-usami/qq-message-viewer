@@ -4,10 +4,11 @@
 //! 重型操作（打开数据库、构建媒体索引、同步搜索缓存）在后台线程执行，
 //! 主线程只更新界面状态。
 
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{Local, TimeZone};
 use gpui::prelude::{FluentBuilder as _, *};
@@ -22,6 +23,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::text::TextView;
 use gpui_component::{
     v_virtual_list, Disableable as _, Root, Sizable as _, VirtualListScrollHandle,
 };
@@ -383,12 +385,6 @@ fn parse_timestamp_input(text: &str) -> Option<i64> {
     None
 }
 
-#[derive(Clone)]
-struct DetailOverlay {
-    title: String,
-    content: String,
-}
-
 /// 消息高度估算缓存键：消息列表边界/长度、媒体显示开关与媒体定位版本任一变化即重算。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SizeCacheKey {
@@ -398,6 +394,7 @@ struct SizeCacheKey {
     last_id: i64,
     show_media: bool,
     media_rev: u64,
+    card_view_rev: u64,
 }
 
 fn stable_text_hash(text: &str) -> u64 {
@@ -454,11 +451,27 @@ fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 fn reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("explorer")
-            .arg("/select,")
-            .arg(path)
-            .spawn()
-            .map(|_| ())
+        use std::os::windows::process::CommandExt;
+        let mut target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let text = target.to_string_lossy().to_string();
+        if let Some(stripped) = text.strip_prefix(r"\\?\UNC\") {
+            // canonicalize 会把 UNC 路径变成 \\?\UNC\server\share，explorer 需要 \\server\share
+            target = PathBuf::from(format!(r"\\{}", stripped));
+        } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            target = PathBuf::from(stripped);
+        }
+        if target.is_file() {
+            // explorer 对分开的 "/select," 与路径参数解析不稳定，偶尔只打开目录不选中文件；
+            // 使用原始命令行参数一次性传入 "/select,\"完整路径\""。
+            let mut cmd = std::process::Command::new("explorer.exe");
+            cmd.raw_arg(format!("/select,\"{}\"", target.display()));
+            cmd.spawn().map(|_| ())
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(&target)
+                .spawn()
+                .map(|_| ())
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -534,6 +547,760 @@ fn pretty_detail_content(content: &str) -> String {
     content.to_string()
 }
 
+/// 上次成功加载的数据库与媒体目录，保存在用户配置目录中。
+#[derive(Clone, Default)]
+struct LastSession {
+    db: Option<PathBuf>,
+    nt_data: Option<PathBuf>,
+}
+
+fn app_config_root() -> Option<PathBuf> {
+    let non_empty = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(target_os = "windows") {
+        non_empty("APPDATA")
+            .or_else(|| non_empty("LOCALAPPDATA"))
+            .or_else(|| non_empty("HOME"))
+            .map(|p| p.join("qq-message-viewer"))
+    } else if cfg!(target_os = "macos") {
+        non_empty("HOME").map(|p| {
+            p.join("Library")
+                .join("Application Support")
+                .join("qq-message-viewer")
+        })
+    } else {
+        non_empty("XDG_CONFIG_HOME")
+            .filter(|p| p.is_absolute())
+            .or_else(|| non_empty("HOME").map(|h| h.join(".config")))
+            .map(|p| p.join("qq-message-viewer"))
+    }
+}
+
+fn load_last_session() -> LastSession {
+    let Some(path) = app_config_root().map(|d| d.join("last_session.json")) else {
+        return LastSession::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return LastSession::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return LastSession::default();
+    };
+    let read_path = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    LastSession {
+        db: read_path("db"),
+        nt_data: read_path("nt_data"),
+    }
+}
+
+fn save_last_session(db: Option<&Path>, nt_data: Option<&Path>) {
+    let Some(root) = app_config_root() else {
+        return;
+    };
+    if std::fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let value = serde_json::json!({
+        "db": db.map(|p| p.to_string_lossy().to_string()),
+        "nt_data": nt_data.map(|p| p.to_string_lossy().to_string()),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(root.join("last_session.json"), text);
+    }
+}
+
+fn image_format_to_image_crate(format: ImageFormat) -> Option<image::ImageFormat> {
+    match format {
+        ImageFormat::Png => Some(image::ImageFormat::Png),
+        ImageFormat::Jpeg => Some(image::ImageFormat::Jpeg),
+        ImageFormat::Gif => Some(image::ImageFormat::Gif),
+        ImageFormat::Webp => Some(image::ImageFormat::WebP),
+        ImageFormat::Bmp => Some(image::ImageFormat::Bmp),
+        ImageFormat::Tiff => Some(image::ImageFormat::Tiff),
+        ImageFormat::Ico => Some(image::ImageFormat::Ico),
+        _ => None,
+    }
+}
+
+/// 把图片解码后统一编码成标准 PNG；Windows 额外生成 CF_DIB（24 位 BGR、自底向上）。
+/// 透明区域在 DIB 中合成到白底，避免旧软件把透明像素显示成黑底；PNG 保留原始 alpha。
+fn prepare_clipboard_image(bytes: &[u8], format: ImageFormat) -> Option<(Vec<u8>, Vec<u8>)> {
+    let fmt = image_format_to_image_crate(format)?;
+    let img = image::load_from_memory_with_format(bytes, fmt).ok()?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+
+    #[cfg(not(target_os = "windows"))]
+    let dib = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    let dib = {
+        let rgba = img.to_rgba8();
+        let w = rgba.width() as usize;
+        let h = rgba.height() as usize;
+        let row_stride = (w * 3 + 3) & !3;
+        let mut dib = Vec::with_capacity(40 + row_stride * h);
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&(w as i32).to_le_bytes());
+        dib.extend_from_slice(&(h as i32).to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&24u16.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&((row_stride * h) as u32).to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        let raw = rgba.as_raw();
+        for y in (0..h).rev() {
+            let row = &raw[y * w * 4..(y + 1) * w * 4];
+            let mut row_len = 0usize;
+            for px in row.chunks_exact(4) {
+                let a = px[3] as u32;
+                let inv = 255 - a;
+                let r = (px[0] as u32 * a + 255 * inv) / 255;
+                let g = (px[1] as u32 * a + 255 * inv) / 255;
+                let b = (px[2] as u32 * a + 255 * inv) / 255;
+                dib.extend_from_slice(&[b as u8, g as u8, r as u8]);
+                row_len += 3;
+            }
+            while row_len < row_stride {
+                dib.push(0);
+                row_len += 1;
+            }
+        }
+        dib
+    };
+    Some((png, dib))
+}
+
+#[cfg(target_os = "windows")]
+fn copy_image_win32(png: &[u8], dib: &[u8]) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Ole::CF_DIB;
+
+    unsafe fn set_bytes(data: &[u8], format: u32) -> bool {
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, data.len());
+            if handle.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                let _ = GlobalFree(handle);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+            let _ = GlobalUnlock(handle);
+            let ok = !SetClipboardData(format, handle as HANDLE).is_null();
+            if !ok {
+                let _ = GlobalFree(handle);
+            }
+            ok
+        }
+    }
+
+    let format_name: Vec<u16> = "PNG".encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !opened {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let png_format = RegisterClipboardFormatW(format_name.as_ptr());
+        let mut ok = set_bytes(dib, CF_DIB as u32);
+        if png_format != 0 {
+            ok |= set_bytes(png, png_format);
+        }
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn try_external_clipboard_png(png: &[u8]) -> bool {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let wayland = std::env::var_os("WAYLAND_DISPLAY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let x11 = std::env::var_os("DISPLAY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let mut attempts: Vec<(&str, Vec<&str>)> = Vec::new();
+    if wayland {
+        attempts.push(("wl-copy", vec!["--type", "image/png"]));
+    }
+    if x11 {
+        attempts.push((
+            "xclip",
+            vec!["-selection", "clipboard", "-t", "image/png", "-i"],
+        ));
+    }
+    for (prog, args) in attempts {
+        let Ok(mut child) = Command::new(prog)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let wrote = if let Some(mut stdin) = child.stdin.take() {
+            let w = stdin.write_all(png).is_ok() && stdin.flush().is_ok();
+            drop(stdin);
+            w
+        } else {
+            false
+        };
+        let ok = wrote && child.wait().map(|s| s.success()).unwrap_or(false);
+        if ok {
+            return true;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    false
+}
+
+fn is_silk_bytes(bytes: &[u8]) -> bool {
+    const HEADER: &[u8] = b"#!SILK_V3";
+    bytes.starts_with(HEADER)
+        || (bytes.len() > 1 && bytes[0] == 0x02 && bytes[1..].starts_with(HEADER))
+}
+
+fn write_wav_file(path: &Path, pcm: &[u8], sample_rate: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let data_len = pcm.len() as u32;
+    let mut out = std::fs::File::create(path)?;
+    out.write_all(b"RIFF")?;
+    out.write_all(&(36u32.saturating_add(data_len)).to_le_bytes())?;
+    out.write_all(b"WAVEfmt ")?;
+    out.write_all(&16u32.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&sample_rate.to_le_bytes())?;
+    out.write_all(&(sample_rate * 2).to_le_bytes())?;
+    out.write_all(&2u16.to_le_bytes())?;
+    out.write_all(&16u16.to_le_bytes())?;
+    out.write_all(b"data")?;
+    out.write_all(&data_len.to_le_bytes())?;
+    out.write_all(pcm)?;
+    out.flush()
+}
+
+fn cleanup_stale_voice_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff =
+        std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(7 * 24 * 3600));
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("wav") {
+            continue;
+        }
+        let Some(modified) = entry.metadata().ok().and_then(|m| m.modified().ok()) else {
+            continue;
+        };
+        if cutoff.is_some_and(|cutoff| modified < cutoff) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wav_duration_ms(path: &Path) -> Option<u64> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 4096];
+    let n = file.read(&mut header).ok()?;
+    let bytes = &header[..n];
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut byte_rate = 0u32;
+    let mut data_len: Option<u64> = None;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let body = &bytes[pos + 8..];
+        if id == b"fmt " && body.len() >= 12 {
+            byte_rate = u32::from_le_bytes(body[8..12].try_into().ok()?);
+        } else if id == b"data" {
+            let total = std::fs::metadata(path).ok().map(|m| m.len()).unwrap_or(0);
+            let remaining = total.saturating_sub((pos + 8) as u64);
+            data_len = Some(if size == 0 || size == u32::MAX as usize {
+                remaining
+            } else {
+                (size as u64).min(remaining)
+            });
+            break;
+        }
+        let next = pos
+            .checked_add(8)?
+            .checked_add(size)?
+            .checked_add(size & 1)?;
+        if next <= pos || next > bytes.len() {
+            break;
+        }
+        pos = next;
+    }
+    if byte_rate == 0 {
+        return None;
+    }
+    let len = data_len?;
+    Some(((len as u128 * 1000) / byte_rate as u128) as u64)
+}
+
+fn decode_voice_to_wav(path: &Path) -> Result<PathBuf, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取语音失败: {e}"))?;
+    if is_silk_bytes(&bytes) {
+        let pcm = silk_codec::decode_silk(bytes.as_slice(), 24000)
+            .map_err(|e| format!("SILK 语音解码失败: {e}"))?;
+        let dir = std::env::temp_dir().join("qq-message-viewer-voice");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建语音缓存目录失败: {e}"))?;
+        cleanup_stale_voice_cache(&dir);
+        // 缓存文件名按源文件内容的 SHA-256 生成：路径不变但文件内容变化时会自动换缓存，
+        // 也不会因路径哈希碰撞而串用不同语音。
+        let hash = {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(&bytes);
+            let mut text = String::with_capacity(32);
+            for b in digest.iter().take(16) {
+                use std::fmt::Write as _;
+                let _ = write!(&mut text, "{b:02x}");
+            }
+            text
+        };
+        let wav = dir.join(format!("{hash}.wav"));
+        let stale = wav
+            .metadata()
+            .map(|m| m.len() < 44 || (m.len() - 44) != pcm.len() as u64)
+            .unwrap_or(true);
+        if stale {
+            write_wav_file(&wav, &pcm, 24000).map_err(|e| format!("写入临时 WAV 失败: {e}"))?;
+        }
+        Ok(wav)
+    } else if bytes.starts_with(b"RIFF") {
+        Ok(path.to_path_buf())
+    } else {
+        // 其他格式（真实 AMR/MP3 等）仍交回系统默认播放器处理
+        Ok(path.to_path_buf())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn play_windows_wav(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        PlaySoundW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            SND_ASYNC | SND_FILENAME | SND_NODEFAULT,
+        ) != 0
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn stop_windows_wav() {
+    use windows_sys::Win32::Media::Audio::PlaySoundW;
+    unsafe {
+        PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
+    }
+}
+
+fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let Some(end) = after.find(';') else {
+            out.push_str(after);
+            return out;
+        };
+        let entity = &after[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(c) = decoded {
+            out.push(c);
+        } else {
+            out.push_str(&after[..=end]);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn xml_attr(xml: &str, name: &str) -> String {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        let mut search_from = 0usize;
+        while let Some(rel) = xml[search_from..].find(&pat) {
+            let pos = search_from + rel;
+            let boundary_ok = xml[..pos]
+                .chars()
+                .next_back()
+                .map(|c| c.is_whitespace() || c == '<')
+                .unwrap_or(true);
+            if boundary_ok {
+                let rest = &xml[pos + pat.len()..];
+                if let Some(end) = rest.find(quote) {
+                    return xml_unescape(&rest[..end]).trim().to_string();
+                }
+            }
+            search_from = pos + pat.len();
+        }
+    }
+    String::new()
+}
+
+fn xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open_pat) {
+        let after_open = &rest[start + open_pat.len()..];
+        let boundary_ok = after_open
+            .chars()
+            .next()
+            .map(|c| c == '>' || c == '/' || c.is_whitespace())
+            .unwrap_or(false);
+        if !boundary_ok {
+            rest = after_open;
+            continue;
+        }
+        let Some(gt) = after_open.find('>') else {
+            break;
+        };
+        // 自闭合标签没有正文，直接跳过，避免把后面的其他标签文本吞进来
+        if after_open[..gt].trim_end().ends_with('/') {
+            rest = &after_open[gt + 1..];
+            continue;
+        }
+        let body = &after_open[gt + 1..];
+        let Some(end) = body.find(&close_pat) else {
+            break;
+        };
+        let text = xml_unescape(body[..end].trim());
+        if !text.is_empty() {
+            out.push(text);
+        }
+        rest = &body[end + close_pat.len()..];
+    }
+    out
+}
+
+fn split_sender_line(line: &str) -> (String, String) {
+    let ascii = line.find(':');
+    let cjk = line.find('：');
+    let pos = match (ascii, cjk) {
+        (Some(a), Some(c)) => Some(a.min(c)),
+        (Some(a), None) => Some(a),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    };
+    if let Some(pos) = pos {
+        let sender = line[..pos].trim();
+        let content = line[pos
+            + line[pos..]
+                .chars()
+                .next()
+                .map(|c| c.len_utf8())
+                .unwrap_or(1)..]
+            .trim();
+        if !sender.is_empty() && sender.chars().count() <= 40 && !content.is_empty() {
+            return (sender.to_string(), content.to_string());
+        }
+    }
+    (String::new(), line.trim().to_string())
+}
+
+fn json_find_string(value: &serde_json::Value, key: &str, depth: usize) -> Option<String> {
+    if depth > 5 {
+        return None;
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(s) = map.get(key).and_then(|v| v.as_str()) {
+                let s = s.trim();
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+            for v in map.values() {
+                if let Some(found) = json_find_string(v, key, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                if let Some(found) = json_find_string(v, key, depth + 1) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Default)]
+struct ParsedCard {
+    title: String,
+    entries: Vec<(String, String)>,
+    footer: String,
+    is_chat_record: bool,
+}
+
+fn parse_ark_card(xml: &str) -> ParsedCard {
+    let brief = xml_attr(xml, "brief");
+    let action = xml_attr(xml, "action");
+    let service = xml_attr(xml, "serviceID");
+    let is_chat_record = action == "viewMultiMsg" || service == "35" || brief.contains("聊天记录");
+    let titles = xml_tag_texts(xml, "title");
+    let summary = xml_tag_texts(xml, "summary")
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    let total = xml_attr(xml, "tSum").parse::<usize>().unwrap_or(0);
+    let title = titles
+        .first()
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if !brief.is_empty() {
+                brief.clone()
+            } else {
+                "卡片消息".into()
+            }
+        });
+    let entries: Vec<(String, String)> = if is_chat_record {
+        titles
+            .iter()
+            .skip(1)
+            .map(|line| split_sender_line(line))
+            .collect()
+    } else {
+        let mut rows: Vec<(String, String)> = titles
+            .iter()
+            .skip(1)
+            .map(|line| (String::new(), line.clone()))
+            .collect();
+        for tag in ["desc", "summary"] {
+            for text in xml_tag_texts(xml, tag) {
+                if !rows.iter().any(|(_, v)| v == &text) {
+                    rows.push((String::new(), text));
+                }
+            }
+        }
+        if rows.is_empty() && !brief.is_empty() {
+            rows.push((String::new(), brief.clone()));
+        }
+        rows
+    };
+    let footer = if is_chat_record && total > entries.len() && !entries.is_empty() {
+        format!(
+            "{} · 本地仅保存转发摘要（{}/{} 条）",
+            if summary.is_empty() {
+                "聊天记录".into()
+            } else {
+                summary
+            },
+            entries.len(),
+            total
+        )
+    } else {
+        summary
+    };
+    ParsedCard {
+        title,
+        entries,
+        footer,
+        is_chat_record,
+    }
+}
+
+fn parse_forward_card(json: &str) -> ParsedCard {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        let preview: String = json.chars().take(100).collect();
+        return ParsedCard {
+            title: "卡片消息".into(),
+            entries: vec![(String::new(), preview)],
+            footer: String::new(),
+            is_chat_record: false,
+        };
+    };
+    let prompt = value
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let desc = value
+        .get("desc")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let fields: [(&str, &str); 13] = [
+        ("title", "标题"),
+        ("subTitle", "副标题"),
+        ("desc", "描述"),
+        ("content", "内容"),
+        ("forwardMessage", "内容"),
+        ("tagName", "来源"),
+        ("tag", "来源"),
+        ("name", "名称"),
+        ("address", "地址"),
+        ("detailDesc", "说明"),
+        ("mailUrl", "链接"),
+        ("jumpUrl", "链接"),
+        ("qqdocurl", "链接"),
+    ];
+    if let Some(meta) = value.get("meta") {
+        for (key, label) in fields {
+            if let Some(found) = json_find_string(meta, key, 0) {
+                let mut text = found;
+                if text.chars().count() > 600 {
+                    text = text.chars().take(600).collect::<String>() + "…";
+                }
+                if seen.insert(text.clone()) {
+                    rows.push((label.to_string(), text));
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        if !desc.is_empty() {
+            rows.push(("描述".into(), desc));
+        } else if !prompt.is_empty() {
+            rows.push((String::new(), prompt.clone()));
+        }
+    }
+    ParsedCard {
+        title: if !prompt.is_empty() {
+            prompt
+        } else {
+            "卡片消息".into()
+        },
+        entries: rows,
+        footer: String::new(),
+        is_chat_record: false,
+    }
+}
+
+fn normalize_markdown_for_compare(s: &str) -> String {
+    let mut out = String::new();
+    for line in s.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed
+            .chars()
+            .all(|c| matches!(c, '-' | '_' | '*' | '=' | ' '))
+        {
+            continue;
+        }
+        let mut t = trimmed;
+        while let Some(rest) = t.strip_prefix('>') {
+            t = rest.trim_start();
+        }
+        if let Some(rest) = t.strip_prefix("- ") {
+            t = rest;
+        } else if let Some(rest) = t.strip_prefix("* ") {
+            t = rest;
+        } else if let Some(rest) = t.strip_prefix("+ ") {
+            t = rest;
+        }
+        for ch in t.chars() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if matches!(ch, '*' | '_' | '`' | '#' | '>') {
+                continue;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn normalize_plain_for_compare(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn is_duplicate_plain_text(segments: &[Segment], idx: usize) -> bool {
+    let Some(Segment::Text { text, .. }) = segments.get(idx) else {
+        return false;
+    };
+    if text.trim().is_empty() {
+        return false;
+    }
+    let plain_sig = normalize_plain_for_compare(text);
+    if plain_sig.is_empty() {
+        return false;
+    }
+    for neighbor in [idx.wrapping_sub(1), idx + 1] {
+        if let Some(Segment::RichText { text: md }) = segments.get(neighbor) {
+            if normalize_markdown_for_compare(md) == plain_sig {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn wrapped_line_count(text: &str, chars_per_line: usize) -> usize {
     let cpl = chars_per_line.max(1);
     let mut lines = 0usize;
@@ -547,17 +1314,26 @@ fn estimated_text_height(text: &str, chars_per_line: usize, line_h: f32) -> f32 
     wrapped_line_count(text, chars_per_line) as f32 * line_h + 10.0
 }
 
-fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) -> Pixels {
+fn estimate_message_height(
+    msg: &Message,
+    show_media: bool,
+    day_change: bool,
+    raw_views: &HashSet<String>,
+) -> Pixels {
     let mut h = 18.0; // 消息行内边距
     if day_change {
         h += 28.0;
     }
     h += 22.0; // 发送者/时间行
     let mut seg_h = 0.0f32;
-    for seg in &msg.segments {
+    for (si, seg) in msg.segments.iter().enumerate() {
+        if is_duplicate_plain_text(&msg.segments, si) {
+            continue;
+        }
+        let raw_key = format!("{}:{}", msg.msg_id, si);
         let part = match seg {
             Segment::Text { text, .. } => estimated_text_height(text, 30, 20.0),
-            Segment::RichText { text } => estimated_text_height(text, 30, 20.0),
+            Segment::RichText { text } => estimated_text_height(text, 28, 20.0) + 34.0,
             Segment::Image {
                 md5,
                 file_name,
@@ -636,18 +1412,42 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
             }
             Segment::GrayTip { text } => estimated_text_height(text, 40, 17.0) + 8.0,
             Segment::Forward { json } => {
-                let preview: String = json.chars().take(120).collect();
-                estimated_text_height(&format!("[合并转发/卡片] {preview}"), 34, 17.0) + 18.0
+                if raw_views.contains(&raw_key) {
+                    estimated_text_height(json, 50, 17.0) + 58.0
+                } else {
+                    let card = parse_forward_card(json);
+                    let rows_h: f32 = card
+                        .entries
+                        .iter()
+                        .map(|(label, value)| {
+                            estimated_text_height(&format!("{label}：{value}"), 34, 18.0) + 2.0
+                        })
+                        .sum();
+                    estimated_text_height(&card.title, 32, 19.0) + rows_h + 58.0
+                }
             }
-            Segment::Ark { xml, name } => {
-                let brief = xml
-                    .find("brief=\"")
-                    .and_then(|pos| {
-                        let rest = &xml[pos + 7..];
-                        rest.find('"').map(|end| rest[..end].to_string())
-                    })
-                    .unwrap_or_else(|| xml.chars().take(100).collect());
-                estimated_text_height(&format!("[卡片 {name}] {brief}"), 32, 17.0) + 18.0
+            Segment::Ark { xml, .. } => {
+                if raw_views.contains(&raw_key) {
+                    estimated_text_height(xml, 50, 17.0) + 58.0
+                } else {
+                    let card = parse_ark_card(xml);
+                    let rows_h: f32 = card
+                        .entries
+                        .iter()
+                        .map(|(sender, content)| {
+                            let line = if sender.is_empty() {
+                                content.clone()
+                            } else {
+                                format!("{sender}: {content}")
+                            };
+                            estimated_text_height(&line, 30, 19.0) + 2.0
+                        })
+                        .sum();
+                    estimated_text_height(&card.title, 32, 19.0)
+                        + rows_h
+                        + estimated_text_height(&card.footer, 34, 16.0)
+                        + 58.0
+                }
             }
             Segment::File {
                 name,
@@ -738,9 +1538,13 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
                         .map(|p| format!(" · {}", p))
                         .unwrap_or_default()
                 );
-                estimated_text_height(&title, 28, 19.0)
+                let mut card_h = estimated_text_height(&title, 28, 19.0)
                     + estimated_text_height(&meta, 34, 17.0)
-                    + 10.0
+                    + 10.0;
+                if local_path.is_some() {
+                    card_h += 36.0;
+                }
+                card_h
             }
             Segment::Face { id, text } => {
                 let label = if text.is_empty() {
@@ -802,6 +1606,18 @@ fn estimate_message_height(msg: &Message, show_media: bool, day_change: bool) ->
     px(h)
 }
 
+#[derive(Clone, Copy)]
+struct VoiceUiState<'a> {
+    playing: Option<&'a str>,
+    decoding: Option<&'a str>,
+}
+
+enum ClipboardPrep {
+    ExternalDone,
+    Image { png: Vec<u8>, dib: Vec<u8> },
+    Unsupported,
+}
+
 pub struct ViewerApp {
     state: UiState,
     session_filter_input: Entity<InputState>,
@@ -845,6 +1661,17 @@ pub struct ViewerApp {
     /// 消息高度估算缓存（避免每帧全量重算）
     size_cache: Option<(SizeCacheKey, Rc<Vec<Size<Pixels>>>)>,
     preview_image: Option<PathBuf>,
+    last_session: LastSession,
+    /// 缓存上次会话路径的存在性，避免每次渲染都在 UI 线程访问网络盘
+    last_db_available: bool,
+    last_media_available: bool,
+    raw_card_views: HashSet<String>,
+    card_view_rev: u64,
+    playing_voice_key: Option<String>,
+    decoding_voice_key: Option<String>,
+    voice_play_seq: u64,
+    voice_decode_seq: u64,
+    voice_child: Option<Arc<Mutex<std::process::Child>>>,
     message_scroll: VirtualListScrollHandle,
     show_search_results: bool,
     ignore_hot_wal: bool,
@@ -852,7 +1679,6 @@ pub struct ViewerApp {
     search_seq: u64,
     nav_seq: u64,
     highlight_msg_id: Option<i64>,
-    detail_overlay: Option<DetailOverlay>,
 }
 
 impl ViewerApp {
@@ -917,6 +1743,9 @@ impl ViewerApp {
             },
         ));
 
+        let last_session = load_last_session();
+        let last_db_available = last_session.db.as_ref().is_some_and(|p| p.is_file());
+        let last_media_available = last_session.nt_data.as_ref().is_some_and(|p| p.is_dir());
         let mut app = Self {
             state: UiState::new(),
             session_filter_input,
@@ -950,6 +1779,16 @@ impl ViewerApp {
             open_seq: 0,
             size_cache: None,
             preview_image: None,
+            last_session,
+            last_db_available,
+            last_media_available,
+            raw_card_views: HashSet::new(),
+            card_view_rev: 0,
+            playing_voice_key: None,
+            decoding_voice_key: None,
+            voice_play_seq: 0,
+            voice_decode_seq: 0,
+            voice_child: None,
             message_scroll: VirtualListScrollHandle::new(),
             show_search_results: false,
             ignore_hot_wal: false,
@@ -957,7 +1796,6 @@ impl ViewerApp {
             search_seq: 0,
             nav_seq: 0,
             highlight_msg_id: None,
-            detail_overlay: None,
         };
 
         if let Some(db) = startup.db.clone() {
@@ -1169,10 +2007,18 @@ impl ViewerApp {
                         view.size_cache = None;
                         view.preview_image = None;
                         view.show_search_results = false;
-                        view.detail_overlay = None;
                         view.highlight_msg_id = None;
+                        view.raw_card_views.clear();
+                        view.card_view_rev = view.card_view_rev.wrapping_add(1);
                         view.current_db_path = Some(path.clone());
                         view.current_nt_data = nt_data.clone();
+                        view.last_session = LastSession {
+                            db: Some(path.clone()),
+                            nt_data: nt_data.clone(),
+                        };
+                        view.last_db_available = true;
+                        view.last_media_available = nt_data.as_ref().is_some_and(|p| p.is_dir());
+                        save_last_session(Some(&path), nt_data.as_deref());
                         view.passphrase = key.clone();
                         view.ignore_hot_wal = ignore_hot_wal;
                         view.pending_open = None;
@@ -1297,6 +2143,12 @@ impl ViewerApp {
                 };
                 let empty = idx.is_empty();
                 view.current_nt_data = Some(dir.clone());
+                view.last_session = LastSession {
+                    db: view.current_db_path.clone(),
+                    nt_data: Some(dir.clone()),
+                };
+                view.last_media_available = true;
+                save_last_session(view.current_db_path.as_deref(), Some(&dir));
                 view.state.set_media_index(Some(idx));
                 view.state.status = if empty {
                     "媒体目录中没有找到可索引文件（已保留占位）".into()
@@ -1336,6 +2188,39 @@ impl ViewerApp {
             });
         })
         .detach();
+    }
+
+    fn on_open_last_session(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(db) = self.last_session.db.clone() else {
+            return;
+        };
+        if !self.last_db_available {
+            self.state.error = Some(format!("上次使用的数据库已不存在: {}", db.display()));
+            cx.notify();
+            return;
+        }
+        let nt_data = if self.last_media_available {
+            self.last_session.nt_data.clone()
+        } else {
+            None
+        };
+        let infer = nt_data.is_none();
+        self.open_database(
+            OpenRequest {
+                path: db,
+                key_text: None,
+                key_file: None,
+                nt_data,
+                infer_nt_data: infer,
+            },
+            window,
+            cx,
+        );
     }
 
     fn on_media_dir(&mut self, _: &ClickEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2010,7 +2895,6 @@ impl ViewerApp {
         };
         self.search_seq = self.search_seq.wrapping_add(1);
         self.searching = false;
-        self.detail_overlay = None;
         self.highlight_msg_id = None;
         self.state.clear_search();
         self.state.clear_cache_results();
@@ -2159,32 +3043,83 @@ impl ViewerApp {
         cx.notify();
     }
 
+    fn toggle_raw_card(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.raw_card_views.remove(&key) {
+            self.raw_card_views.insert(key);
+        }
+        self.card_view_rev = self.card_view_rev.wrapping_add(1);
+        self.size_cache = None;
+        cx.notify();
+    }
+
     fn copy_image_to_clipboard(&mut self, path: &Path, cx: &mut Context<Self>) {
-        // 文件读取放到后台，写剪贴板回到 UI 线程
+        // 读取、统一转 PNG/CF_DIB，以及 Linux 外部剪贴板写入都在后台完成。
         let path = path.to_path_buf();
         let path_for_task = path.clone();
-        let task = cx.background_spawn(async move { std::fs::read(&path_for_task) });
+        let task = cx.background_spawn(async move {
+            let bytes = std::fs::read(&path_for_task).map_err(|e| format!("读取图片失败: {e}"))?;
+            let Some(format) = detect_image_format(&bytes) else {
+                return Ok(ClipboardPrep::Unsupported);
+            };
+            let Some((png, dib)) = prepare_clipboard_image(&bytes, format) else {
+                return Ok(ClipboardPrep::Unsupported);
+            };
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                if try_external_clipboard_png(&png) {
+                    return Ok(ClipboardPrep::ExternalDone);
+                }
+                let wayland = std::env::var_os("WAYLAND_DISPLAY")
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                let x11 = std::env::var_os("DISPLAY")
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false);
+                if wayland && !x11 {
+                    return Err(
+                        "未找到 wl-copy（请安装 wl-clipboard）或 xclip，无法写入 Wayland 图片剪贴板"
+                            .into(),
+                    );
+                }
+            }
+            Ok(ClipboardPrep::Image { png, dib })
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| {
                 match result {
-                    Ok(bytes) => match detect_image_format(&bytes) {
-                        Some(format) => {
-                            let image = Image::from_bytes(format, bytes);
+                    Ok(ClipboardPrep::ExternalDone) => {
+                        view.state.status = "已复制图片到剪贴板".into();
+                        view.state.error = None;
+                    }
+                    Ok(ClipboardPrep::Image { png, dib }) => {
+                        #[cfg(target_os = "windows")]
+                        let handled = copy_image_win32(&png, &dib);
+                        #[cfg(not(target_os = "windows"))]
+                        let handled = {
+                            let _ = &dib;
+                            false
+                        };
+                        if handled {
+                            view.state.status = "已复制图片到剪贴板".into();
+                            view.state.error = None;
+                        } else {
+                            // 退回 GPUI 剪贴板：传入已转码的标准 PNG，避免把 JPEG 字节标成 image/png。
+                            let image = Image::from_bytes(ImageFormat::Png, png);
                             cx.write_to_clipboard(ClipboardItem::new_image(&image));
                             view.state.status = "已复制图片到剪贴板".into();
                             view.state.error = None;
                         }
-                        None => {
-                            view.state.error =
-                                Some("无法识别该图片格式，已改为复制文件路径".into());
-                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                path.display().to_string(),
-                            ));
-                        }
-                    },
+                    }
+                    Ok(ClipboardPrep::Unsupported) => {
+                        view.state.error =
+                            Some("无法识别或转换该图片格式，已改为复制文件路径".into());
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            path.display().to_string(),
+                        ));
+                    }
                     Err(e) => {
-                        view.state.error = Some(format!("读取图片失败: {e}"));
+                        view.state.error = Some(e);
                     }
                 }
                 cx.notify();
@@ -2206,17 +3141,213 @@ impl ViewerApp {
         cx.notify();
     }
 
-    fn play_audio(&mut self, path: &Path, cx: &mut Context<Self>) {
-        match open_with_default_app(path) {
-            Ok(()) => {
-                self.state.status = format!("已用系统播放器打开: {}", path.display());
-                self.state.error = None;
-            }
-            Err(e) => {
-                self.state.error = Some(format!("打开语音文件失败: {e}"));
+    fn play_audio(&mut self, path: &Path, key: String, cx: &mut Context<Self>) {
+        // 新请求立即停掉旧播放，并使仍在解码的旧请求失效
+        self.stop_voice_playback();
+        self.voice_decode_seq = self.voice_decode_seq.wrapping_add(1);
+        let decode_seq = self.voice_decode_seq;
+        self.decoding_voice_key = Some(key.clone());
+        let path_buf = path.to_path_buf();
+        let task = cx.background_spawn(async move { decode_voice_to_wav(&path_buf) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.voice_decode_seq != decode_seq {
+                    // 已有更新的播放请求或已停止，丢弃过期解码结果
+                    return;
+                }
+                view.decoding_voice_key = None;
+                match result {
+                    Ok(wav) => match view.start_wav_playback(&wav, key, cx) {
+                        Ok(true) => {
+                            view.state.status = "正在软件内播放语音…".into();
+                            view.state.error = None;
+                        }
+                        Ok(false) => {
+                            view.state.status =
+                                format!("已用系统播放器打开语音: {}", wav.display());
+                            view.state.error = None;
+                        }
+                        Err(e) => {
+                            view.state.error = Some(format!("播放语音失败: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        view.state.error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn stop_voice_playback(&mut self) {
+        self.voice_play_seq = self.voice_play_seq.wrapping_add(1);
+        self.voice_decode_seq = self.voice_decode_seq.wrapping_add(1);
+        self.decoding_voice_key = None;
+        if let Some(child) = self.voice_child.take() {
+            if let Ok(mut child) = child.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
-        cx.notify();
+        #[cfg(target_os = "windows")]
+        stop_windows_wav();
+        self.playing_voice_key = None;
+    }
+
+    #[cfg(unix)]
+    fn register_child_voice(
+        &mut self,
+        child: std::process::Child,
+        key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.voice_play_seq = self.voice_play_seq.wrapping_add(1);
+        let seq = self.voice_play_seq;
+        let shared = Arc::new(Mutex::new(child));
+        self.voice_child = Some(shared.clone());
+        self.playing_voice_key = Some(key);
+        let executor = cx.background_executor().clone();
+        let task = cx.background_spawn(async move {
+            loop {
+                let finished = match shared.lock() {
+                    Ok(mut child) => match child.try_wait() {
+                        Ok(Some(_)) => true,
+                        Ok(None) => false,
+                        Err(_) => true,
+                    },
+                    Err(_) => true,
+                };
+                if finished {
+                    break;
+                }
+                executor.timer(std::time::Duration::from_millis(80)).await;
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.voice_play_seq == seq {
+                    view.voice_child = None;
+                    view.playing_voice_key = None;
+                    if view.state.status.starts_with("正在软件内播放语音") {
+                        view.state.status = "语音播放完成".into();
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn register_windows_voice(&mut self, key: String, duration_ms: u64, cx: &mut Context<Self>) {
+        self.voice_play_seq = self.voice_play_seq.wrapping_add(1);
+        let seq = self.voice_play_seq;
+        self.playing_voice_key = Some(key);
+        let delay = std::time::Duration::from_millis(
+            duration_ms.clamp(200, 10 * 60 * 1000).saturating_add(100),
+        );
+        let executor = cx.background_executor().clone();
+        let task = cx.background_spawn(async move {
+            executor.timer(delay).await;
+        });
+        cx.spawn(async move |this, cx| {
+            task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.voice_play_seq == seq {
+                    view.playing_voice_key = None;
+                    if view.state.status.starts_with("正在软件内播放语音") {
+                        view.state.status = "语音播放完成".into();
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_wav_playback(
+        &mut self,
+        path: &Path,
+        key: String,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<bool> {
+        self.stop_voice_playback();
+        #[cfg(target_os = "windows")]
+        {
+            if play_windows_wav(path) {
+                let duration_ms = wav_duration_ms(path).unwrap_or(3000);
+                self.register_windows_voice(key, duration_ms, cx);
+                return Ok(true);
+            }
+            open_with_default_app(path)?;
+            return Ok(false);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let child = std::process::Command::new("afplay")
+                .arg(path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            self.register_child_voice(child, key, cx);
+            return Ok(true);
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::process::{Command, Stdio};
+            let is_wav = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("wav"))
+                .unwrap_or(false);
+            let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+            if is_wav {
+                candidates.extend([
+                    ("paplay", &[][..]),
+                    ("pw-play", &[][..]),
+                    ("aplay", &["-q"][..]),
+                ]);
+            }
+            candidates.extend([
+                (
+                    "ffplay",
+                    &["-nodisp", "-autoexit", "-loglevel", "quiet"][..],
+                ),
+                (
+                    "mpv",
+                    &["--no-video", "--really-quiet", "--no-terminal"][..],
+                ),
+            ]);
+            for (prog, args) in candidates {
+                match Command::new(prog)
+                    .args(args)
+                    .arg(path)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => {
+                        self.register_child_voice(child, key, cx);
+                        return Ok(true);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            open_with_default_app(path)?;
+            Ok(false)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (key, cx);
+            open_with_default_app(path)?;
+            Ok(false)
+        }
     }
 
     fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2234,6 +3365,11 @@ impl ViewerApp {
             .as_ref()
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_else(|| "未选择媒体目录".into());
+        let show_last_db = self
+            .last_db_available
+            .then(|| self.last_session.db.clone())
+            .flatten()
+            .filter(|p| self.current_db_path.as_ref() != Some(p));
 
         let mut row = div()
             .w_full()
@@ -2278,7 +3414,16 @@ impl ViewerApp {
                     .primary()
                     .label("打开数据库")
                     .on_click(cx.listener(Self::on_open_db)),
-            )
+            );
+        if show_last_db.is_some() {
+            row = row.child(
+                Button::new("open-last-db")
+                    .small()
+                    .label("上次数据库")
+                    .on_click(cx.listener(Self::on_open_last_session)),
+            );
+        }
+        row = row
             .child(
                 Button::new("media-dir")
                     .small()
@@ -2534,7 +3679,7 @@ impl ViewerApp {
                 .map(|prev| prev.date_bucket != msg.date_bucket)
                 .unwrap_or(true);
         let show_media = self.state.show_media;
-        let height = estimate_message_height(msg, show_media, day_change);
+        let height = estimate_message_height(msg, show_media, day_change, &self.raw_card_views);
         let is_system = msg.sender_uid.is_empty() && !msg.is_self;
         let who = if msg.is_self {
             "我".to_string()
@@ -2639,7 +3784,21 @@ impl ViewerApp {
             );
         } else {
             for (si, seg) in msg.segments.iter().enumerate() {
-                segs.push(Self::render_segment(seg, msg.msg_id, si, show_media, cx));
+                if is_duplicate_plain_text(&msg.segments, si) {
+                    continue;
+                }
+                segs.push(Self::render_segment(
+                    seg,
+                    msg.msg_id,
+                    si,
+                    show_media,
+                    &self.raw_card_views,
+                    VoiceUiState {
+                        playing: self.playing_voice_key.as_deref(),
+                        decoding: self.decoding_voice_key.as_deref(),
+                    },
+                    cx,
+                ));
             }
         }
         bubble = bubble.children(segs);
@@ -2660,6 +3819,8 @@ impl ViewerApp {
         msg_id: i64,
         si: usize,
         show_media: bool,
+        raw_views: &HashSet<String>,
+        voice_state: VoiceUiState<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match seg {
@@ -2673,16 +3834,32 @@ impl ViewerApp {
                     20.0,
                 ))
                 .into_any_element(),
-            Segment::RichText { text } => div()
-                .whitespace_normal()
-                .child(selectable_text(
-                    format!("msg-richtext-{}-{}", msg_id, si),
-                    text.clone(),
-                    theme::TEXT,
-                    14.0,
-                    20.0,
-                ))
-                .into_any_element(),
+            Segment::RichText { text } => {
+                let raw_md = text.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w_full()
+                    .child(
+                        div().w_full().child(
+                            TextView::markdown(format!("msg-md-{}-{}", msg_id, si), text.clone())
+                                .selectable(true)
+                                .w_full(),
+                        ),
+                    )
+                    .child(
+                        Button::new(format!("md-copy-{}-{}", msg_id, si))
+                            .small()
+                            .ghost()
+                            .label("复制原始 Markdown")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.copy_text(raw_md.clone(), cx);
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .into_any_element()
+            }
             Segment::Image {
                 md5,
                 file_name,
@@ -2815,6 +3992,8 @@ impl ViewerApp {
                             msg_id,
                             si + 1000 + idx,
                             show_media,
+                            raw_views,
+                            voice_state,
                             cx,
                         ));
                     }
@@ -2953,6 +4132,10 @@ impl ViewerApp {
                     let play_path = path.clone();
                     let reveal_path = path.clone();
                     let copy_path = path.display().to_string();
+                    let voice_key = format!("{}:{}", msg_id, si);
+                    let is_playing = voice_state.playing == Some(voice_key.as_str());
+                    let is_decoding = voice_state.decoding == Some(voice_key.as_str());
+                    let voice_key_for_click = voice_key.clone();
                     card = card.child(
                         div()
                             .flex()
@@ -2964,9 +4147,29 @@ impl ViewerApp {
                                 Button::new(format!("voice-play-{}-{}", msg_id, si))
                                     .small()
                                     .primary()
-                                    .label("播放")
+                                    .label(if is_decoding {
+                                        "加载中…"
+                                    } else if is_playing {
+                                        "停止"
+                                    } else {
+                                        "播放"
+                                    })
+                                    .disabled(is_decoding)
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.play_audio(&play_path, cx);
+                                        if this.playing_voice_key.as_deref()
+                                            == Some(voice_key_for_click.as_str())
+                                        {
+                                            this.stop_voice_playback();
+                                            this.state.status = "已停止语音播放".into();
+                                            this.state.error = None;
+                                            cx.notify();
+                                        } else {
+                                            this.play_audio(
+                                                &play_path,
+                                                voice_key_for_click.clone(),
+                                                cx,
+                                            );
+                                        }
                                         cx.stop_propagation();
                                     })),
                             )
@@ -3008,16 +4211,8 @@ impl ViewerApp {
                 duration,
                 local_path,
                 ..
-            } => div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(theme::CARD))
-                .border_1()
-                .border_color(rgb(theme::BORDER))
-                .child(format!(
+            } => {
+                let title = format!(
                     "[视频] {} · {}x{} · {}s",
                     if file_name.is_empty() {
                         "(未命名)"
@@ -3027,16 +4222,75 @@ impl ViewerApp {
                     width,
                     height,
                     duration.unwrap_or(0)
-                ))
-                .child(div().text_xs().text_color(rgb(theme::MUTED)).child(format!(
-                            "md5={}{}",
-                            md5,
-                            local_path
-                                .as_ref()
-                                .map(|p| format!(" · {}", p))
-                                .unwrap_or_default()
-                        )))
-                .into_any_element(),
+                );
+                let meta = format!(
+                    "md5={}{}",
+                    md5,
+                    local_path
+                        .as_ref()
+                        .map(|p| format!(" · {}", p))
+                        .unwrap_or_default()
+                );
+                let existing = local_path.as_ref().map(PathBuf::from);
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(theme::CARD))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::MUTED))
+                            .whitespace_normal()
+                            .child(meta),
+                    );
+                if let Some(p) = local_path.as_ref() {
+                    card = card.child(div().w_full().whitespace_normal().child(selectable_text(
+                        format!("video-path-{}-{}", msg_id, si),
+                        p.clone(),
+                        theme::SUBTLE,
+                        12.0,
+                        17.0,
+                    )));
+                }
+                if let Some(path) = existing {
+                    let reveal_path = path.clone();
+                    let copy_path = path.display().to_string();
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new(format!("video-reveal-{}-{}", msg_id, si))
+                                    .small()
+                                    .label("在文件夹中显示")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.reveal_path(&reveal_path, cx);
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("video-copy-{}-{}", msg_id, si))
+                                    .small()
+                                    .ghost()
+                                    .label("复制视频路径")
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.copy_text(copy_path.clone(), cx);
+                                        cx.stop_propagation();
+                                    })),
+                            ),
+                    );
+                }
+                card.into_any_element()
+            }
             Segment::Face { id, text } => div()
                 .px_2()
                 .py_1()
@@ -3066,66 +4320,269 @@ impl ViewerApp {
                 ))
                 .into_any_element(),
             Segment::Forward { json } => {
-                let preview: String = json.chars().take(120).collect();
-                // 美化（JSON 解析）仅在点击展开时进行，避免每帧解析
-                let raw_for_click = json.clone();
-                div()
-                    .id(format!("forward-card-{}-{}", msg_id, si))
-                    .px_2()
-                    .py_1()
+                let raw_key = format!("{}:{}", msg_id, si);
+                let show_raw = raw_views.contains(&raw_key);
+                let key_for_toggle = raw_key.clone();
+                let raw_for_copy = json.clone();
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
                     .rounded_md()
                     .bg(rgb(theme::CARD))
                     .border_1()
                     .border_color(rgb(theme::BORDER))
-                    .text_xs()
-                    .text_color(rgb(theme::MUTED))
-                    .whitespace_normal()
-                    .cursor_pointer()
-                    .hover(|this| this.bg(rgb(theme::HOVER)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.detail_overlay = Some(DetailOverlay {
-                            title: "合并转发 / 卡片消息".into(),
-                            content: pretty_detail_content(&raw_for_click),
-                        });
-                        cx.notify();
-                        cx.stop_propagation();
-                    }))
-                    .child(format!("[合并转发/卡片] {preview}  · 点击展开查看"))
-                    .into_any_element()
+                    .text_sm();
+                if show_raw {
+                    card = card
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::SUBTLE))
+                                .child("卡片消息 · 原始 JSON"),
+                        )
+                        .child(div().w_full().whitespace_normal().child(selectable_text(
+                            format!("forward-raw-{}-{}", msg_id, si),
+                            pretty_detail_content(json),
+                            theme::TEXT,
+                            12.0,
+                            17.0,
+                        )));
+                } else {
+                    let parsed = parse_forward_card(json);
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_normal()
+                                    .child(parsed.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(rgb(theme::SUBTLE))
+                                    .child("卡片消息"),
+                            ),
+                    );
+                    for (idx, (label, value)) in parsed.entries.iter().enumerate() {
+                        let text = if label.is_empty() {
+                            value.clone()
+                        } else {
+                            format!("{}：{}", label, value)
+                        };
+                        card =
+                            card.child(div().w_full().whitespace_normal().child(selectable_text(
+                                format!("forward-row-{}-{}-{}", msg_id, si, idx),
+                                text,
+                                theme::TEXT,
+                                13.0,
+                                19.0,
+                            )));
+                    }
+                    if !parsed.footer.is_empty() {
+                        card = card.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .whitespace_normal()
+                                .child(parsed.footer.clone()),
+                        );
+                    }
+                }
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new(format!("forward-toggle-{}-{}", msg_id, si))
+                                .small()
+                                .label(if show_raw {
+                                    "对话视图"
+                                } else {
+                                    "原始 JSON"
+                                })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.toggle_raw_card(key_for_toggle.clone(), cx);
+                                    cx.stop_propagation();
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("forward-copy-{}-{}", msg_id, si))
+                                .small()
+                                .ghost()
+                                .label(if show_raw {
+                                    "复制 JSON"
+                                } else {
+                                    "复制原文"
+                                })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.copy_text(raw_for_copy.clone(), cx);
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                );
+                card.into_any_element()
             }
-            Segment::Ark { xml, name } => {
-                let brief = xml
-                    .find("brief=\"")
-                    .and_then(|pos| {
-                        let rest = &xml[pos + 7..];
-                        rest.find('"').map(|end| rest[..end].to_string())
-                    })
-                    .unwrap_or_else(|| xml.chars().take(100).collect());
-                // 美化（JSON 解析）仅在点击展开时进行，避免每帧解析
-                let raw_for_click = xml.clone();
-                let title = format!("卡片消息：{}", name);
-                div()
-                    .id(format!("ark-card-{}-{}", msg_id, si))
-                    .px_2()
-                    .py_1()
+            Segment::Ark { xml, .. } => {
+                let raw_key = format!("{}:{}", msg_id, si);
+                let show_raw = raw_views.contains(&raw_key);
+                let key_for_toggle = raw_key.clone();
+                let raw_for_copy = xml.clone();
+                let mut card = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
                     .rounded_md()
                     .bg(rgb(theme::CARD))
                     .border_1()
                     .border_color(rgb(theme::BORDER))
-                    .text_xs()
-                    .whitespace_normal()
-                    .cursor_pointer()
-                    .hover(|this| this.bg(rgb(theme::HOVER)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.detail_overlay = Some(DetailOverlay {
-                            title: title.clone(),
-                            content: pretty_detail_content(&raw_for_click),
-                        });
-                        cx.notify();
-                        cx.stop_propagation();
-                    }))
-                    .child(format!("[卡片 {}] {}  · 点击展开查看", name, brief))
-                    .into_any_element()
+                    .text_sm();
+                if show_raw {
+                    card = card
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::SUBTLE))
+                                .child("卡片消息 · 原始 XML"),
+                        )
+                        .child(div().w_full().whitespace_normal().child(selectable_text(
+                            format!("ark-raw-{}-{}", msg_id, si),
+                            xml.clone(),
+                            theme::TEXT,
+                            12.0,
+                            17.0,
+                        )));
+                } else {
+                    let parsed = parse_ark_card(xml);
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_normal()
+                                    .child(parsed.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(rgb(theme::SUBTLE))
+                                    .child(if parsed.is_chat_record {
+                                        "聊天记录"
+                                    } else {
+                                        "卡片消息"
+                                    }),
+                            ),
+                    );
+                    for (idx, (sender, content)) in parsed.entries.iter().enumerate() {
+                        if parsed.is_chat_record && !sender.is_empty() {
+                            card = card.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_start()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w(px(92.))
+                                            .flex_none()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme::ACCENT))
+                                            .child(sender.clone()),
+                                    )
+                                    .child(div().flex_1().min_w(px(0.)).child(selectable_text(
+                                        format!("ark-chat-{}-{}-{}", msg_id, si, idx),
+                                        content.clone(),
+                                        theme::TEXT,
+                                        13.0,
+                                        19.0,
+                                    ))),
+                            );
+                        } else {
+                            let text = if sender.is_empty() {
+                                content.clone()
+                            } else {
+                                format!("{}: {}", sender, content)
+                            };
+                            card = card.child(div().w_full().whitespace_normal().child(
+                                selectable_text(
+                                    format!("ark-row-{}-{}-{}", msg_id, si, idx),
+                                    text,
+                                    theme::TEXT,
+                                    13.0,
+                                    19.0,
+                                ),
+                            ));
+                        }
+                    }
+                    if !parsed.footer.is_empty() {
+                        card = card.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::MUTED))
+                                .whitespace_normal()
+                                .child(parsed.footer.clone()),
+                        );
+                    }
+                }
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            Button::new(format!("ark-toggle-{}-{}", msg_id, si))
+                                .small()
+                                .label(if show_raw {
+                                    "对话视图"
+                                } else {
+                                    "原始 XML"
+                                })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.toggle_raw_card(key_for_toggle.clone(), cx);
+                                    cx.stop_propagation();
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("ark-copy-{}-{}", msg_id, si))
+                                .small()
+                                .ghost()
+                                .label(if show_raw {
+                                    "复制 XML"
+                                } else {
+                                    "复制原文"
+                                })
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.copy_text(raw_for_copy.clone(), cx);
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                );
+                card.into_any_element()
             }
             Segment::RedBag { summary } => div()
                 .px_2()
@@ -3605,6 +5062,7 @@ impl ViewerApp {
             last_id: self.state.messages.last().map(|m| m.msg_id).unwrap_or(0),
             show_media,
             media_rev: self.state.media_rev,
+            card_view_rev: self.card_view_rev,
         };
         let sizes = match self.size_cache.as_ref() {
             Some((k, sizes)) if *k == key => sizes.clone(),
@@ -3618,7 +5076,8 @@ impl ViewerApp {
                             .get(ix.saturating_sub(1))
                             .map(|prev| prev.date_bucket != msg.date_bucket)
                             .unwrap_or(true);
-                    let h = estimate_message_height(msg, show_media, day_change);
+                    let h =
+                        estimate_message_height(msg, show_media, day_change, &self.raw_card_views);
                     sizes.push(size(px(0.), h));
                 }
                 let sizes = Rc::new(sizes);
@@ -3684,6 +5143,30 @@ impl ViewerApp {
                             .on_click(cx.listener(Self::on_media_dir)),
                     ),
             )
+            .when_some(
+                self.last_db_available
+                    .then(|| self.last_session.db.clone())
+                    .flatten(),
+                |this, db| {
+                    let name = db
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| db.display().to_string());
+                    let media_note = self
+                        .last_session
+                        .nt_data
+                        .as_ref()
+                        .filter(|_| self.last_media_available)
+                        .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+                        .map(|s| format!("（媒体目录：{}）", s))
+                        .unwrap_or_default();
+                    this.child(
+                        Button::new("welcome-last")
+                            .label(format!("加载上次数据库：{}{}", name, media_note))
+                            .on_click(cx.listener(Self::on_open_last_session)),
+                    )
+                },
+            )
             .when_some(self.state.error.clone(), |this, err| {
                 this.child(
                     div()
@@ -3712,6 +5195,7 @@ impl ViewerApp {
             .left(px(0.))
             .w_full()
             .h_full()
+            .occlude()
             .bg(rgb(0x000000).opacity(0.78))
             .flex()
             .flex_col()
@@ -3727,7 +5211,10 @@ impl ViewerApp {
                     .max_w(px(920.))
                     .max_h(px(620.))
                     .rounded_md()
-                    .object_fit(ObjectFit::Contain),
+                    .object_fit(ObjectFit::Contain)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                    })),
             )
             .child(
                 div()
@@ -3784,112 +5271,6 @@ impl ViewerApp {
             .into_any_element()
     }
 
-    fn render_detail_overlay(&self, detail: &DetailOverlay, cx: &mut Context<Self>) -> AnyElement {
-        let content_for_copy = detail.content.clone();
-        div()
-            .id("detail-overlay")
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .w_full()
-            .h_full()
-            .bg(rgb(0x000000).opacity(0.55))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.detail_overlay = None;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("detail-dialog")
-                    .w(px(860.))
-                    .max_w(px(920.))
-                    .max_h(px(640.))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(theme::SURFACE))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(detail.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("detail-copy")
-                                            .small()
-                                            .label("复制内容")
-                                            .on_click(cx.listener(
-                                                move |this, _: &ClickEvent, _, cx| {
-                                                    this.copy_text(content_for_copy.clone(), cx);
-                                                    cx.stop_propagation();
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        Button::new("detail-close")
-                                            .small()
-                                            .ghost()
-                                            .label("关闭")
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, _, cx| {
-                                                    this.detail_overlay = None;
-                                                    cx.notify();
-                                                    cx.stop_propagation();
-                                                },
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("detail-scroll")
-                            .flex_1()
-                            .min_h(px(0.))
-                            .overflow_scroll()
-                            .p_3()
-                            .rounded_md()
-                            .bg(rgb(theme::CARD))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
-                            .child(selectable_text(
-                                format!(
-                                    "detail-content-{}-{}",
-                                    stable_text_hash(&detail.title),
-                                    stable_text_hash(&detail.content)
-                                ),
-                                detail.content.clone(),
-                                theme::TEXT,
-                                12.0,
-                                18.0,
-                            )),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_hot_wal_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let pending = self
             .current_db_path
@@ -3903,6 +5284,7 @@ impl ViewerApp {
             .left(px(0.))
             .w_full()
             .h_full()
+            .occlude()
             .bg(rgb(0x000000).opacity(0.45))
             .flex()
             .items_center()
@@ -4068,6 +5450,12 @@ impl ViewerApp {
     }
 }
 
+impl Drop for ViewerApp {
+    fn drop(&mut self) {
+        self.stop_voice_playback();
+    }
+}
+
 impl Render for ViewerApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut root = div()
@@ -4095,11 +5483,23 @@ impl Render for ViewerApp {
         if let Some(path) = self.preview_image.clone() {
             root = root.child(self.render_preview(&path, cx));
         }
-        if let Some(detail) = self.detail_overlay.clone() {
-            root = root.child(self.render_detail_overlay(&detail, cx));
-        }
         if self.show_key_dialog {
-            root = root.child(self.render_key_dialog(cx));
+            let dialog = self.render_key_dialog(cx);
+            root = root.child(
+                div()
+                    .id("key-overlay")
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w_full()
+                    .h_full()
+                    .occlude()
+                    .bg(rgb(0x000000).opacity(0.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(dialog),
+            );
         }
         if self.show_hot_wal_dialog {
             root = root.child(self.render_hot_wal_dialog(cx));
