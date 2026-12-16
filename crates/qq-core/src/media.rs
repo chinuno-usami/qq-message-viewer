@@ -405,21 +405,25 @@ mod tests {
     #[test]
     fn priority_ignores_root_components() {
         // root 自身含 temp/thumb 时不应全部降级
-        let root = Path::new("/tmp/Temp/thumbs/nt_data");
+        let root = std::env::temp_dir()
+            .join("Temp")
+            .join("thumbs")
+            .join("nt_data");
+        let under = |parts: &[&str]| parts.iter().fold(root.clone(), |p, c| p.join(c));
         assert_eq!(
-            path_priority(Some(root), &root.join("Pic/2026-01/x.jpg")),
+            path_priority(Some(&root), &under(&["Pic", "2026-01", "x.jpg"])),
             Priority::Other
         );
         assert_eq!(
-            path_priority(Some(root), &root.join("Pic/2026-01/Ori/x.jpg")),
+            path_priority(Some(&root), &under(&["Pic", "2026-01", "Ori", "x.jpg"])),
             Priority::Ori
         );
         assert_eq!(
-            path_priority(Some(root), &root.join("Pic/2026-01/Thumb/x.jpg")),
+            path_priority(Some(&root), &under(&["Pic", "2026-01", "Thumb", "x.jpg"])),
             Priority::Thumb
         );
         assert_eq!(
-            path_priority(Some(root), &root.join("Pic/Orient/x.jpg")),
+            path_priority(Some(&root), &under(&["Pic", "Orient", "x.jpg"])),
             Priority::Temp
         );
     }
@@ -428,8 +432,9 @@ mod tests {
     fn same_md5_image_and_video_are_separated() {
         let dir = std::env::temp_dir().join(format!("qq-media-kind-{}", std::process::id()));
         let md5 = "0123456789abcdef0123456789abcdef";
-        let vdir = dir.join("Video/2026-01/Ori");
-        let tdir = dir.join("Video/2026-01/Thumb");
+        // 逐段 join（不要用含 '/' 的字符串）：Windows 上与目录遍历得到的路径字符串一致
+        let vdir = dir.join("Video").join("2026-01").join("Ori");
+        let tdir = dir.join("Video").join("2026-01").join("Thumb");
         let _ = std::fs::create_dir_all(&vdir);
         let _ = std::fs::create_dir_all(&tdir);
         let video = vdir.join(format!("{}.mp4", md5));
