@@ -112,6 +112,29 @@ fn extract_md5_any(fields: &[Field], nums: &[u32]) -> String {
     }
     String::new()
 }
+
+/// 图片段旧数据的 `45503` 兜底：该字段通常是资源 ID / 下载令牌，
+/// 仅在内容明确是合法 MD5（32 位 hex 文本，或 16 字节非 UTF-8 二进制）时采用，
+/// 避免把 16 字节的可打印资源令牌误判成 MD5。
+fn extract_legacy_image_md5_45503(fields: &[Field]) -> String {
+    let Some(f) = fields
+        .iter()
+        .find(|f| f.number == 45503 && f.wire_type == 2)
+    else {
+        return String::new();
+    };
+    if let Ok(s) = std::str::from_utf8(&f.bytes) {
+        let t = s.trim().to_lowercase();
+        if t.len() == 32 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+            return t;
+        }
+        return String::new();
+    }
+    if f.bytes.len() == 16 {
+        return to_hex(&f.bytes);
+    }
+    String::new()
+}
 /// 是否含 \t \n \r 以外的 ASCII 控制字符（< 0x20）——这类字节更可能是嵌套 protobuf。
 fn has_control_bytes(b: &[u8]) -> bool {
     b.iter()
@@ -551,7 +574,16 @@ fn parse_content_fields(fields: &[Field], depth: usize) -> Option<Segment> {
                 Some(raw_path)
             };
             Segment::Image {
-                md5: extract_md5_any(fields, &[45406, 45862]),
+                // 图片优先取 md5Bytes / 封面 MD5；部分旧版本图片段只在 45503 中存内容 MD5，
+                // 仅严格校验通过时作为最后兜底，避免把资源 ID 误当 MD5。
+                md5: {
+                    let primary = extract_md5_any(fields, &[45406, 45862]);
+                    if primary.is_empty() {
+                        extract_legacy_image_md5_45503(fields)
+                    } else {
+                        primary
+                    }
+                },
                 file_name: extract_string_any(fields, &[45402, 45403, 45815]),
                 local_path: None,
                 raw_local_path,
@@ -884,7 +916,14 @@ mod tests {
             2,
             &[
                 field_bytes(45402, b"a.jpg"),
-                field_bytes(45503, b"resid-not-an-md5"),
+                field_bytes(45503, b"not-an-md5-token"),
+            ],
+        );
+        let file = content(
+            3,
+            &[
+                field_bytes(45402, b"a.pdf"),
+                field_bytes(45503, b"not-an-md5-token"),
             ],
         );
         let voice = content(
@@ -901,10 +940,43 @@ mod tests {
                 field_bytes(45503, b"not-an-md5-token"),
             ],
         );
-        let segs = parse_msg_body(&body(&[image, voice, video])).unwrap();
+        let segs = parse_msg_body(&body(&[image, file, voice, video])).unwrap();
         assert!(matches!(&segs[0], Segment::Image { md5, .. } if md5.is_empty()));
-        assert!(matches!(&segs[1], Segment::Voice { md5, .. } if md5.is_empty()));
-        assert!(matches!(&segs[2], Segment::Video { md5, .. } if md5.is_empty()));
+        assert!(matches!(&segs[1], Segment::File { md5, .. } if md5.is_empty()));
+        assert!(matches!(&segs[2], Segment::Voice { md5, .. } if md5.is_empty()));
+        assert!(matches!(&segs[3], Segment::Video { md5, .. } if md5.is_empty()));
+    }
+
+    #[test]
+    fn legacy_image_md5_45503_is_used_only_as_fallback() {
+        let legacy_md5 = "cd".repeat(16);
+        let binary_md5 = [0xffu8; 16];
+        let image = content(
+            2,
+            &[
+                field_bytes(45402, b"anim.gif"),
+                field_bytes(45503, legacy_md5.as_bytes()),
+            ],
+        );
+        let image_with_primary = content(
+            2,
+            &[
+                field_bytes(45402, b"anim.gif"),
+                field_bytes(45406, &[0xab; 16]),
+                field_bytes(45503, legacy_md5.as_bytes()),
+            ],
+        );
+        let image_binary = content(
+            2,
+            &[
+                field_bytes(45402, b"anim.gif"),
+                field_bytes(45503, &binary_md5),
+            ],
+        );
+        let segs = parse_msg_body(&body(&[image, image_with_primary, image_binary])).unwrap();
+        assert!(matches!(&segs[0], Segment::Image { md5, .. } if md5 == &legacy_md5));
+        assert!(matches!(&segs[1], Segment::Image { md5, .. } if md5 == &"ab".repeat(16)));
+        assert!(matches!(&segs[2], Segment::Image { md5, .. } if md5 == &"ff".repeat(16)));
     }
 
     #[test]

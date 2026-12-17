@@ -75,6 +75,8 @@ pub struct MediaIndex {
     by_name: HashMap<String, (Priority, PathBuf)>,
     /// (媒体类别, 小写 stem (去扩展名，及 '_' 前缀 md5)) → 最佳路径
     by_stem: HashMap<(MediaKind, String), (Priority, PathBuf)>,
+    /// 小写 stem → 最佳 GIF 路径；图片消息优先选真实 GIF，避免命中同 stem 的静态预览图
+    gif_by_stem: HashMap<String, (Priority, PathBuf)>,
     /// 文件消息可用的附件路径（优先原目录，Pic/Ori 等仅作兜底）
     file_by_name: HashMap<String, (Priority, PathBuf)>,
     file_by_stem: HashMap<(MediaKind, String), (Priority, PathBuf)>,
@@ -190,6 +192,11 @@ impl MediaIndex {
         }
         if let Some(stem) = Path::new(&lower_name).file_stem().and_then(|s| s.to_str()) {
             insert_best(&mut self.by_stem, (kind, stem.to_string()), prio, &path);
+            let gif_allowed =
+                lower_name.ends_with(".gif") && (prio as u8) < (Priority::Thumb as u8);
+            if gif_allowed {
+                insert_best(&mut self.gif_by_stem, stem.to_string(), prio, &path);
+            }
             if let Some(file_prio) = file_prio {
                 insert_best(
                     &mut self.file_by_stem,
@@ -202,6 +209,9 @@ impl MediaIndex {
             if let Some((head, _)) = stem.split_once('_') {
                 if head.len() == 32 && head.chars().all(|c| c.is_ascii_hexdigit()) {
                     insert_best(&mut self.by_stem, (kind, head.to_string()), prio, &path);
+                    if gif_allowed {
+                        insert_best(&mut self.gif_by_stem, head.to_string(), prio, &path);
+                    }
                     if let Some(file_prio) = file_prio {
                         insert_best(
                             &mut self.file_by_stem,
@@ -334,9 +344,30 @@ impl MediaIndex {
     }
 
     pub fn resolve_image(&self, raw: Option<&str>, md5: &str, file_name: &str) -> Option<PathBuf> {
-        raw.and_then(|r| self.resolve_raw_path(r))
+        let raw_path = raw.and_then(|r| self.resolve_raw_path(r));
+        if raw_path.as_deref().is_some_and(|p| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+        }) {
+            return raw_path;
+        }
+        // QQ 常为 GIF 同时缓存 `<md5>.gif` 原图和 `<md5>.jpg/.png` 静态预览，
+        // 且预览图可能位于更高优先级目录（如 Pic/Ori），需要优先选中 GIF 才有动画。
+        if let Some(gif) = self.find_gif_by_stem(md5) {
+            return Some(gif);
+        }
+        raw_path
             .or_else(|| self.find_by_md5_kinds(md5, &[MediaKind::Image, MediaKind::Other]))
             .or_else(|| self.find_by_name(file_name))
+    }
+
+    fn find_gif_by_stem(&self, md5: &str) -> Option<PathBuf> {
+        let k = md5.trim().to_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        self.gif_by_stem.get(&k).map(|(_, p)| p.clone())
     }
 
     pub fn resolve_file(&self, raw: Option<&str>, md5: &str, name: &str) -> Option<PathBuf> {
@@ -807,6 +838,88 @@ mod tests {
         assert_eq!(idx.resolve_file(None, md5, "report.pdf"), None);
         assert_eq!(idx.resolve_file(None, md5, "photo.jpg"), Some(pic.clone()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn image_resolution_prefers_gif_over_static_preview_with_same_stem() {
+        let dir = std::env::temp_dir().join(format!("qq-media-gif-{}", std::process::id()));
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let preview = dir
+            .join("Pic")
+            .join("2026-01")
+            .join("Ori")
+            .join(format!("{md5}.jpg"));
+        let gif = dir
+            .join("Emoji")
+            .join("emoji-related")
+            .join("pack")
+            .join(format!("{md5}.gif"));
+        let _ = std::fs::create_dir_all(preview.parent().unwrap());
+        let _ = std::fs::create_dir_all(gif.parent().unwrap());
+        let _ = std::fs::write(&preview, b"static-preview");
+        let _ = std::fs::write(&gif, b"animated-gif");
+        let idx = MediaIndex::build(&dir);
+
+        assert_eq!(
+            idx.resolve_image(None, md5, "preview.jpg"),
+            Some(gif.clone())
+        );
+        // 旧消息里的 raw 路径也可能指向 QQ 缓存下来的静态 jpg 预览，仍需优先 GIF
+        let raw_jpg = preview.to_string_lossy().to_string();
+        assert_eq!(
+            idx.resolve_image(Some(&raw_jpg), md5, "preview.jpg"),
+            Some(gif.clone())
+        );
+        // 没有 GIF 时仍正常回退静态图
+        let _ = std::fs::remove_file(&gif);
+        let idx = MediaIndex::build(&dir);
+        assert_eq!(idx.resolve_image(None, md5, "preview.jpg"), Some(preview));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gif_index_ignores_thumb_temp_and_handles_suffix_alias() {
+        let dir = std::env::temp_dir().join(format!("qq-media-gif-index-{}", std::process::id()));
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let preview = dir
+            .join("Pic")
+            .join("2026-01")
+            .join("Ori")
+            .join(format!("{md5}.jpg"));
+        let thumb_gif = dir
+            .join("Pic")
+            .join("2026-01")
+            .join("Thumb")
+            .join(format!("{md5}.gif"));
+        let temp_gif = dir
+            .join("Pic")
+            .join("2026-01")
+            .join("OriTemp")
+            .join(format!("{md5}.gif"));
+        let alias_gif = dir
+            .join("Emoji")
+            .join("emoji-related")
+            .join("pack")
+            .join(format!("{md5}_thu.gif"));
+        let _ = std::fs::create_dir_all(preview.parent().unwrap());
+        let _ = std::fs::create_dir_all(thumb_gif.parent().unwrap());
+        let _ = std::fs::create_dir_all(temp_gif.parent().unwrap());
+        let _ = std::fs::create_dir_all(alias_gif.parent().unwrap());
+        let _ = std::fs::write(&preview, b"static-original");
+        let _ = std::fs::write(&thumb_gif, b"thumb-gif");
+        let _ = std::fs::write(&temp_gif, b"temp-gif");
+        let idx = MediaIndex::build(&dir);
+        // Thumb/Temp 里的 GIF 不应覆盖 Ori 中正常的静态原图
+        assert_eq!(
+            idx.resolve_image(None, md5, "preview.jpg"),
+            Some(preview.clone())
+        );
+
+        let _ = std::fs::write(&alias_gif, b"animated-gif-alias");
+        let idx = MediaIndex::build(&dir);
+        // md5_thu.gif 的 md5 别名也应进入 GIF 索引，并优先于静态预览图
+        assert_eq!(idx.resolve_image(None, md5, "preview.jpg"), Some(alias_gif));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

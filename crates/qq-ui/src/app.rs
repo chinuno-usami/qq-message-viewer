@@ -6386,6 +6386,7 @@ impl ViewerApp {
             }))
             .child(
                 img(path.to_path_buf())
+                    .id("preview-image")
                     .max_w(px(920.))
                     .max_h(px(620.))
                     .rounded_md()
